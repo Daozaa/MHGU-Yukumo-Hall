@@ -1,0 +1,256 @@
+diff --git a/sdk/runtime-mod/README.md b/sdk/runtime-mod/README.md
+index 34c74176..e3f54976 100644
+--- a/sdk/runtime-mod/README.md
++++ b/sdk/runtime-mod/README.md
+@@ -181,3 +181,18 @@ python3 sdk/runtime-mod/rmod_check.py build/runtime_mods/my-mod
+ 完整教程：[`docs/RUNTIME-MOD-TUTORIAL.md`](../../docs/RUNTIME-MOD-TUTORIAL.md)；性能/限制对比：[`docs/RUNTIME-MODS-VS-FORGE.md`](../../docs/RUNTIME-MODS-VS-FORGE.md)；审核清单：[`docs/RUNTIME-MOD-REVIEW.md`](../../docs/RUNTIME-MOD-REVIEW.md)。
+ 
+ `kind = wasm` + `wasm = mod.wasm`；WAMR 2.3.0 **Fast-JIT 默认**（`.aot` 走 AOT；Android interp/AOT）（`RM_WASM_INTERP=1` 退回解释器），import 模块 `rm`、导出 `rmod_init`/hook/event/action 回调；ABI 见 [`wasm/rmod_wasm.h`](wasm/rmod_wasm.h)，示例 [`examples/wasm-hello`](examples/wasm-hello)，状态与限制见 [`docs/RUNTIME-MODS-PHASE2.md`](../../docs/RUNTIME-MODS-PHASE2.md)。支持 bool/int/text/float/choice/action F1、locale 键、hooks/events（含 add_addr/remove；`game.update/hit/monster.*/rank/net/equip` 命名点事件）、依赖、config getter、guest bytes/call/scan、patches、game_base/mod_version/point_addr；管理行显示 `kind=lua|native|wasm`；Linux 桌面（Fast-JIT 默认，`.aot` 走 AOT）/ Android arm64（interp 或 `.aot` AOT；交叉构建）；Windows/OHOS 暂为 stub。AOT：用 `sdk/runtime-mod/fetch_wamrc.sh` 取预编译 wamrc 2.3.0，`wamrc -o mod.aot mod.wasm`（Android 用 `--target=aarch64`），manifest 写 `wasm = mod.wasm` + `aot_x86_64`/`aot_aarch64`（或通用 `aot`）；缺 AOT 时回退 wasm。
++
++## 原生资源辅助函数
++
++ABI 17 的 C/C++ 模组可将 runtime 和 sdk/runtime-mod/lib 加到头文件搜索路径。以下函数均在游戏线程使用，无需更换宿主程序。
++
++- [guest_buffer.h](lib/guest_buffer.h) 提供 rm_guest_buffer_read 和 rm_guest_buffer_write。它们按宿主支持的块大小传输连续缓冲区。批量传输出错时，已完成的部分仍然生效。
++- rm_guest_upload_relative 接受数据与相对于缓冲区首地址的 32 位指针字段位置数组。每个字段为小端相对偏移，零值保留。函数检查范围，复制到新分配的内存并修正地址。失败时释放分配并返回 0。成功后由调用方持有，在游戏不再引用该资源时使用 guest_free 释放。
++- [mhgu_resource.h](lib/mhgu_resource.h) 提供 rm_mhgu_resource_borrow 和 rm_mhgu_resource_matches。针对 MHGU 1.4.0 的资源管理器，以不带扩展名的完整路径和资源类型读取现有对象。查找不会加载或持有资源。换场前丢弃指针，切勿释放借用的对象。先复核对象是否仍匹配，再使用缓存的地址。
++
++在仓库根目录执行以下无游戏资源测试。
++
++```sh
++cc -std=c11 -Iruntime -Isdk/runtime-mod/lib tests/test_guest_buffer.c -o test_guest_buffer
++./test_guest_buffer
++```
+diff --git a/sdk/runtime-mod/lib/guest_buffer.h b/sdk/runtime-mod/lib/guest_buffer.h
+new file mode 100644
+index 00000000..9174c16d
+--- /dev/null
++++ b/sdk/runtime-mod/lib/guest_buffer.h
+@@ -0,0 +1,70 @@
++// Header-only helpers for Native ABI v17. Use from game-thread callbacks.
++// Copy calls split at the host's 4096-byte limit. They return zero on
++// success. A failed transfer may have copied a prefix of the buffer.
++#ifndef RELINK_SDK_GUEST_BUFFER_H
++#define RELINK_SDK_GUEST_BUFFER_H
++#include "mod_native.h"
++
++static inline int rm_guest_span_valid(uint32_t address, size_t size) {
++    return size == 0 || (address != 0 && size - 1 <= UINT32_MAX - address);
++}
++
++static inline int rm_guest_buffer_read(const RmHostApi *api, uint32_t address,
++                                       void *dst, size_t size) {
++    if (!size) return 0;
++    if (!api || !dst || !api->guest_read_bytes || !rm_guest_span_valid(address, size)) return -1;
++    uint8_t *p = (uint8_t *)dst;
++    while (size) {
++        int n = size > 4096 ? 4096 : (int)size;
++        int status = api->guest_read_bytes(api, address, p, n);
++        if (status) return status;
++        size -= n;
++        p += n;
++        address += (uint32_t)n;
++    }
++    return 0;
++}
++
++static inline int rm_guest_buffer_write(const RmHostApi *api, uint32_t address,
++                                        const void *src, size_t size) {
++    if (!size) return 0;
++    if (!api || !src || !api->guest_write_bytes || !rm_guest_span_valid(address, size)) return -1;
++    const uint8_t *p = (const uint8_t *)src;
++    while (size) {
++        int n = size > 4096 ? 4096 : (int)size;
++        int status = api->guest_write_bytes(api, address, p, n);
++        if (status) return status;
++        size -= n;
++        p += n;
++        address += (uint32_t)n;
++    }
++    return 0;
++}
++
++// Relocate little-endian, nonzero relative u32 offsets in a newly allocated
++// asset. Callers describe the pointer fields, so host code does not depend
++// on game-specific MOD/LMT structures. Never publish a partial upload.
++// The caller owns the returned block and frees it after the last consumer.
++static inline uint32_t rm_guest_upload_relative(const RmHostApi *api, const void *bytes,
++                                                uint32_t size, const uint32_t *fields,
++                                                size_t count) {
++    if (!api || !bytes || !size || (count && (!fields || size < 4)) ||
++        !api->guest_alloc || !api->guest_free || !api->guest_write_u32) return 0;
++    const uint8_t *p = (const uint8_t *)bytes;
++    uint32_t base = api->guest_alloc(api, size);
++    if (!base) return 0;
++    if (rm_guest_buffer_write(api, base, p, size)) goto fail;
++    for (size_t i = 0; i < count; ++i) {
++        uint32_t at = fields[i];
++        if (at > size - 4) goto fail;
++        uint32_t off = (uint32_t)p[at] | (uint32_t)p[at+1] << 8 |
++                       (uint32_t)p[at+2] << 16 | (uint32_t)p[at+3] << 24;
++        if (off >= size) goto fail;
++        if (off && api->guest_write_u32(api, base + at, base + off)) goto fail;
++    }
++    return base;
++fail:
++    api->guest_free(api, base);
++    return 0;
++}
++#endif
+diff --git a/sdk/runtime-mod/lib/mhgu_resource.h b/sdk/runtime-mod/lib/mhgu_resource.h
+new file mode 100644
+index 00000000..6ea06e71
+--- /dev/null
++++ b/sdk/runtime-mod/lib/mhgu_resource.h
+@@ -0,0 +1,39 @@
++// Non-owning lookup for an already resident MHGU 1.4.0 cResource.
++// See runtime/nvn/frame_report.c for the manager layout. Do not call
++// getResource for frame-by-frame inspection: it can retain the resource.
++// The caller must never release the borrowed pointer. Do not keep it
++// across scene changes. Revalidate a cached pointer before each use.
++#ifndef RELINK_SDK_MHGU_RESOURCE_H
++#define RELINK_SDK_MHGU_RESOURCE_H
++#include "guest_buffer.h"
++#include <string.h>
++
++static inline int rm_mhgu_resource_matches(const RmHostApi *api, uint32_t r,
++                                            const char *path, uint32_t type) {
++    uint32_t magic, tag;
++    char name[64];
++    return api && api->guest_read_u32 && api->guest_read_bytes && path && r && !(r & 3) && rm_guest_span_valid(r, 0x60) &&
++           !api->guest_read_u32(api, r + 4, &magic) && (magic & 0xffff) == 0x5253 &&
++           !api->guest_read_u32(api, r + 0x5c, &tag) && type == tag &&
++           !api->guest_read_bytes(api, r + 8, name, sizeof name) &&
++           memchr(name, 0, sizeof name) && !strcmp(name, path);
++}
++
++static inline uint32_t rm_mhgu_resource_borrow(const RmHostApi *api, uint32_t manager,
++                                                const char *path, uint32_t type) {
++    uint32_t page[1024];
++    const uint32_t end = 0x33cf0;
++    if (!api || !path || !manager || !rm_guest_span_valid(manager, end)) return 0;
++    for (uint32_t off = 0x40; off < end; off += sizeof page) {
++        uint32_t n = end - off;
++        if (n > sizeof page) n = sizeof page;
++        if (rm_guest_buffer_read(api, manager + off, page, n)) return 0;
++        for (uint32_t i = 0; i < n/4; ++i) {
++            uint32_t r = page[i];
++            if (r >= 0x08000000u && !(r & 3) && rm_mhgu_resource_matches(api,r,path,type))
++                return r;
++        }
++    }
++    return 0;
++}
++#endif
+diff --git a/tests/test_guest_buffer.c b/tests/test_guest_buffer.c
+new file mode 100644
+index 00000000..948cb94c
+--- /dev/null
++++ b/tests/test_guest_buffer.c
+@@ -0,0 +1,106 @@
++// Build with -Iruntime -Isdk/runtime-mod/lib. No game assets required.
++#include "mhgu_resource.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++enum { BASE = 4096, SIZE = 8205 };
++static uint8_t memory[SIZE];
++static unsigned calls, allocations, failure;
++static uint32_t allocate(const RmHostApi *api, uint32_t n) {
++    (void)api;
++    assert(!allocations && n <= SIZE);
++    allocations++;
++    return BASE;
++}
++static int release(const RmHostApi *api, uint32_t addr) {
++    (void)api;
++    assert(allocations == 1 && addr == BASE);
++    allocations--;
++    return 0;
++}
++static int write_bytes(const RmHostApi *api, uint32_t addr, const void *p, int n) {
++    (void)api;
++    assert(n > 0 && n <= 4096 && addr >= BASE && addr + n <= BASE + SIZE);
++    if (++calls == failure) return -7;
++    memcpy(memory + addr - BASE, p, (size_t)n);
++    return 0;
++}
++static int write_word(const RmHostApi *api, uint32_t addr, uint32_t value) {
++    return write_bytes(api, addr, &value, 4);
++}
++static int read_bytes(const RmHostApi *api, uint32_t addr, void *p, int n) {
++    (void)api;
++    assert(n > 0 && n <= 4096 && addr >= BASE && addr + n <= BASE + SIZE);
++    if (++calls == failure) return -7;
++    memcpy(p, memory + addr - BASE, (size_t)n);
++    return 0;
++}
++enum { MANAGER = 0x08030000u, RESOURCE = 0x08100000u };
++static uint8_t manager[0x33cf0], resource[96];
++static int read_res(const RmHostApi *api, uint32_t addr, void *p, int n) {
++    (void)api;
++    assert(n > 0 && n <= 4096);
++    if (addr >= RESOURCE && addr + n <= RESOURCE + sizeof resource)
++        memcpy(p, resource + addr - RESOURCE, (size_t)n);
++    else if (addr >= MANAGER && addr + n <= MANAGER + sizeof manager)
++        memcpy(p, manager + addr - MANAGER, (size_t)n);
++    else return -1;
++    return 0;
++}
++static int read_word(const RmHostApi *api, uint32_t addr, uint32_t *out) {
++    return read_res(api, addr, out, 4);
++}
++static void test_resource(void) {
++    RmHostApi api = {0};
++    api.guest_read_bytes = read_res;
++    api.guest_read_u32 = read_word;
++    uint32_t addr = RESOURCE, magic = 0x5253, tag = 0x58a15856;
++    memcpy(manager + sizeof manager - 4, &addr, 4);
++    memcpy(resource + 4, &magic, 4);
++    memcpy(resource + 8, "stage", 6);
++    memcpy(resource + 0x5c, &tag, 4);
++    assert(rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag) == addr);
++    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag+1));
++    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "other", tag));
++    memset(resource+8, 'a', 64);
++    assert(!rm_mhgu_resource_matches(&api, addr, "stage", tag));
++    resource[4] = 0;
++    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag));
++}
++int main(void) {
++    test_resource();
++    RmHostApi api = {0};
++    api.guest_alloc = allocate;
++    api.guest_free = release;
++    api.guest_write_bytes = write_bytes;
++    api.guest_read_bytes = read_bytes;
++    api.guest_write_u32 = write_word;
++    uint8_t bytes[SIZE] = {0}, result[SIZE] = {0};
++    bytes[0] = 16;
++    bytes[SIZE-1] = 97;
++    assert(!rm_guest_buffer_read(&api, 0, NULL, 0));
++    assert(rm_guest_buffer_write(&api, UINT32_MAX, bytes, 2) != 0);
++    assert(!calls);
++    assert(!rm_guest_buffer_write(&api, BASE, bytes, SIZE));
++    assert(!rm_guest_buffer_read(&api, BASE, result, SIZE));
++    assert(calls == 6 && !memcmp(result, bytes, SIZE));
++    uint32_t fields[] = {0, 4};
++    assert(rm_guest_upload_relative(&api, bytes, SIZE, fields, 2) == BASE);
++    uint32_t relocated[2];
++    memcpy(relocated, memory, sizeof relocated);
++    assert(relocated[0] == BASE + 16 && !relocated[1]);
++    release(&api, BASE);
++    for (unsigned i = 1; i <= 4; ++i) {
++        failure = calls+i;
++        assert(!rm_guest_upload_relative(&api, bytes, SIZE, fields, 2));
++        assert(!allocations);
++    }
++    failure = 0;
++    fields[1] = SIZE-3;
++    assert(!rm_guest_upload_relative(&api, bytes, SIZE, fields, 2));
++    bytes[2] = 255;
++    assert(!rm_guest_upload_relative(&api, bytes, SIZE, fields, 1));
++    assert(!allocations);
++    puts("guest buffer tests passed");
++}

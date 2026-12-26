@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+dist/
+build/
+runtime_mods/
+generated_motion.h
+generated_poses.h
+*.iso
+*.at3
+*.opus
+*.arc
+*.dll
+*.exe
+*.wav
