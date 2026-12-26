@@ -6,7 +6,7 @@
 #include <wchar.h>
 #include <ctype.h>
 
-static const wchar_t *names[]={L"mod.ini",L"yukumo_hall.dll",L"hall.arc",L"actors.arc",L"actions.arc",L"village.arc",L"clerk502.gmd",L"clerk503.gmd",L"hall.opus",L"towel.arc"};
+static const wchar_t *names[]={L"mod.ini",L"yukumo_hall.dll",L"hall.arc",L"actors.arc",L"actions.arc",L"village.arc",L"clerk502.gmd",L"clerk503.gmd",L"hall.opus",L"towel.arc",L"landing.arc",L"clerk526.gmd",L"visitor.arc",L"clerk323.gmd"};
 static int dir(const wchar_t *name){
     if(CreateDirectoryW(name,NULL))return 1;
     DWORD a=GetFileAttributesW(name);
@@ -94,7 +94,7 @@ static int install(void){
 }
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE prev,PWSTR args,int show){
     wchar_t path[1024]={0};
-    const wchar_t *title=L"结云村集会浴场 0.6.0";
+    const wchar_t *title=L"结云村集会浴场 0.9.1";
 #ifdef TEST_INSTALL
     return install();
 #else

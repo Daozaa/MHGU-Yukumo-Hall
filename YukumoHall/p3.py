@@ -113,3 +113,4 @@ def unpack(package, ge):
             result.append(Part(mesh,name,tex,xyz,uv,rgba,faces))
     assert len(result) == groups + 2  # mesh 140 has three instances
     return result, list(textures(item(3)))
+

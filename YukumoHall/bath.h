@@ -18,12 +18,9 @@ static void advance_change(U pl,ULONGLONG now){
         logmsg("changed at %llu",age);
     }
     if(changing==1)move(pl,change_position[0],change_position[1],change_position[2]);
-    else if(change_side)move(pl,1479,-72,593);
-    else move(pl,994,-67,595);
+    else if(change_side)move(pl,1479,-78.5f,593);
+    else move(pl,994,-71.5f,595);
     if(age>=1590){changing=invisible=0;change_at=now;bath_keys=0;}
-}
-static void announce(U id,int duration){
-    message=id;news_until=GetTickCount64()+duration;
 }
 // Native town motion lists, in GU's (slot << 8) | motion format.
 // Only a constant placement change is needed for seated tavern motions:
@@ -64,7 +61,7 @@ static int seat_offset(U pl,U code,float height){
 static void stop_bath(U pl){
     unbind_motion();
     restore_offset();
-    seated=action=leaving=0;sit=0;
+    seated=action=0;sit=0;
     play_clip(pl,1,6,0,1);
 }
 static void gesture(U pl,U type,U code,float from,float lower){
@@ -88,25 +85,18 @@ static void bath_frame(U pl,U key,float x,float y,float z){
         ULONGLONG age=now-action_at,elapsed=now-sat_at;
         int finished=age>180&&frame>=end-2;
         if(action==RISE){
-            sit=1-ease(frame/fmaxf(1,end-1));
-            if(finished||age>3500){
-                if(leaving)gesture(pl,FLEX,STRETCH,0,0);
-                else stop_bath(pl);
-            }
+            sit=rise_from*(1-ease(frame/fmaxf(1,end-1)));
+            if(finished||age>3500)stop_bath(pl);
             return;
         }
-        if(action==FLEX){
-            if(!recovery&&age>410)recovery=now;
-            if(finished||age>3500){
-                stop_bath(pl);pending=1;announce(1,2450);logmsg("bath ready on standing");
-            }
+        if(key&B){
+            rise_from=sit;
+            gesture(pl,RISE,STAND_UP,0,0);
             return;
         }
         sit=ease(elapsed/1900.f);
         if(action!=IDLE){
-            if((age>350&&(key&(A|B|YKEY)))||finished||age>8000){
-                gesture(pl,IDLE,SOAK,0,47);
-            }
+            if(finished||age>8000)gesture(pl,IDLE,SOAK,0,47);
             return;
         }
         if((get(pl+0x4b4)&0xffff)==SIT_DOWN){
@@ -114,25 +104,20 @@ static void bath_frame(U pl,U key,float x,float y,float z){
             return;
         }
         if(age<150)return;
-        prompt=SOAKING;
-        if(key&YKEY){
-            leaving=elapsed>=4000&&!pending;
-            gesture(pl,RISE,STAND_UP,0,0);
-            logmsg("stood after %llu ms earn=%u",elapsed,leaving);
-        }else if(key&UP)gesture(pl,RECLINE,LIE_DOWN,0,16);
+        if(key&UP)gesture(pl,RECLINE,LIE_DOWN,0,16);
         else if(key&DOWN)gesture(pl,BOW,LEAN,0,24);
-        else if(key&A)gesture(pl,REST,FOOTBATH,195,8);
+        else if(key&(LEFT|RIGHT))gesture(pl,REST,FOOTBATH,195,8);
         return;
     }
     if(x>2200&&y< -136){
         prompt=POOL;
-        if(key&YKEY){
+        if(key&A){
             seated=1;sat_at=now;
             anchor[0]=x;anchor[1]=y;anchor[2]=z;
             gesture(pl,IDLE,SIT_DOWN,0,0);
             logmsg("sat down %.0f %.0f %.0f",x,y,z);
         }
-    }else if(x<1610&&z>428){
+    }else if(x<1565&&z>526){
         prompt=HOST;
         if(key&A)change_clothes(pl,0);
     }

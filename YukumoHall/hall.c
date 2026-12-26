@@ -22,26 +22,27 @@ static void put(U addr,U val){api->guest_write_u32(api,addr,val);}
 static float real(U addr){float f=0;api->guest_read_bytes(api,addr,&f,4);return f;}
 #include "stream.h"
 enum { GC=0x1a8ca48, PLAYERS=0x1a85b58, AREA=0x1a979f0, PAD=0x1a8c670,
-       QUEST=0x1a8ad90, A=0x2000, B=0x4000 };
+       A=0x2000, B=0x4000 };
 enum { STOCK, ARRIVING, HALL, HUNT };
-enum { NONE, BATH, SOAKING, EXIT, HOST, POOL, PREPARE };
+enum { NONE, BATH, EXIT, HOST, POOL, PREPARE, ROOM_EXIT };
 enum { XKEY=0x1000,YKEY=0x8000,UP=16,RIGHT=32,DOWN=64,LEFT=128,LKEY=256 };
-static U ticks,walk,ready,since,phase,in_pool,stable,return_to_gate;
-static _Atomic U pending;
-static _Atomic U message,changing,invisible;
-static ULONGLONG change_start,recovery;
+static U ticks,walk,ready,since,phase,in_pool,return_to_gate;
+static U arriving_from_room,arriving_in_room;
+static const float room_spawn[]={3450,14.8f,5307};
+static const float hall_room_spawn[]={195,-72.f,285};
+static _Atomic U changing,invisible;
+static ULONGLONG change_start;
 static float change_position[3];
 static U change_side;
 static U part_kind=44;
 static float ease(float x){float t=fmaxf(0,fminf(1,x));return t*t*(3-2*t);}
-enum { IDLE, RISE, FLEX, RECLINE, BOW, REST };
-enum { SIT_DOWN=0x2d5, STAND_UP=0x2d6, STRETCH=0x207,
+enum { IDLE, RISE, RECLINE, BOW, REST };
+enum { SIT_DOWN=0x2d5, STAND_UP=0x2d6,
        LIE_DOWN=0x378, LEAN=0x374, FOOTBATH=0x333, SOAK=0x38c };
 static _Atomic U seated;
-static U leaving;
 static _Atomic U action;
 static ULONGLONG sat_at,action_at;
-static float anchor[3],sit;
+static float anchor[3],sit,rise_from;
 static _Atomic U busy,hide_weapon;
 static U player(void);
 // Hunter Wardrobe exposes the requested outfit on the game thread. Keep
@@ -91,7 +92,7 @@ static void draw(RmCallHandle *c,const RmHostApi *a,void *unused){
     a->call_next(a,c);
 }
 static _Atomic U show;
-static ULONGLONG news_until,change_at;
+static ULONGLONG change_at;
 static _Bool (*network_up)(void);
 static U player(void){
     U gc=get(GC),sp=get(PLAYERS);
@@ -136,22 +137,26 @@ static void supply(RmCallHandle *c,const RmHostApi *a,void *u){
     if(res||sequence>1)a->call_skip(a,c,res);else a->call_next(a,c);
 }
 static U bath_keys;
+static U captured_keys(U pad){
+    if(changing||seated){
+        U modifiers=pad?get(pad+0x6bf4):0;
+        return 0xf000|((modifiers&LKEY)?0:UP|DOWN|LEFT|RIGHT);
+    }
+    return prompt==BATH||prompt==HOST||prompt==PREPARE||prompt==ROOM_EXIT||prompt==EXIT||
+           (in_pool&&prompt==POOL)?A:0;
+}
 static void gameplay(RmCallHandle *c,const RmHostApi *a,void *u){
-    if(phase!=HALL||busy||!show)return;
+    if((phase!=HALL&&prompt!=ROOM_EXIT)||busy||!show)return;
     U key=0;
-    U block=changing||seated?0xf000u:prompt==BATH||prompt==HOST||prompt==PREPARE||prompt==EXIT?A:in_pool&&prompt==POOL?YKEY:0;
+    U block=captured_keys(get(PAD));
     if(block&&!a->call_arg(a,c,1,&key))a->call_set_arg(a,c,1,key&~block);
 }
 static void walking(RmCallHandle *call,const RmHostApi *a, void *user){
     walk=ticks;
-    if(phase!=HALL||busy||!show)return;
+    if((phase!=HALL&&prompt!=ROOM_EXIT)||busy||!show)return;
     U pad=get(PAD);
     if(!pad)return;
-    U key=get(pad+0x6bfc),block=0;
-    if(changing)block=0xf000;
-    else if(seated)block=0xf000;
-    else if(prompt==BATH||prompt==HOST||prompt==PREPARE||prompt==EXIT)block=A;
-    else if(in_pool&&prompt==POOL)block=YKEY;
+    U key=get(pad+0x6bfc),block=captured_keys(pad);
     if(key&block){
         bath_keys|=key&block;
         put(pad+0x6bfc,key&~block);
@@ -161,13 +166,20 @@ static void move(U pl,float x,float y,float z){
     float pos[]={x,y,z};
     api->guest_write_bytes(api,pl+64,pos,12);
 }
+static void face(U pl,uint16_t yaw){
+    float half_angle=yaw*(3.141592654f/65536);
+    const float rotation[]={0,sinf(half_angle),0,cosf(half_angle)};
+    api->guest_write_bytes(api,pl+0xfec,&yaw,sizeof yaw);
+    api->guest_write_bytes(api,pl+0x14a0,&yaw,sizeof yaw);
+    api->guest_write_bytes(api,pl+80,rotation,sizeof rotation);
+}
 static void restore_offset(void);
 static void unbind_motion(void);
 static void clear_bath(void){
     unbind_motion();
     restore_offset();
-    seated=leaving=action=bath_keys=message=0;
-    sit=0;recovery=0;
+    seated=action=bath_keys=0;
+    sit=0;
 }
 static U find_res(const char *path,U type);
 static U seat_table,loc_table;
@@ -178,7 +190,7 @@ static void set_row(U addr,uint8_t v){api->guest_write_bytes(api,addr,&v,1);}
 // only while at the door. Never write back into a reloaded resource.
 static U gate_resource,gate_row,gate_camera;
 static unsigned char gate_backup[32];
-static const float gate_pos[4]={-810,-874,-480,0};
+static const float gate_pos[4]={-729,-874,-480,0};
 static void gate_zone(int at_door){
     if(!at_door&&!gate_row)return;
     const char *path="stage\\v04\\v04a00\\v04a00";
@@ -192,7 +204,7 @@ static void gate_zone(int at_door){
         gate_row=0;
     }else if(row&&at_door&&!gate_row&&row_id(row+16)==16&&fabsf(real(row)+1809)<5){
         if(api->guest_read_bytes(api,row,gate_backup,32))return;
-        struct {float pos[4]; U type; float height,radius; U angle;} action={{-810,-874,-480,0},3,400,184,0};
+        struct {float pos[4]; U type; float height,radius; U angle;} action={{-729,-874,-480,0},3,400,237,0};
         if(!api->guest_write_bytes(api,row,&action,sizeof action)){
             gate_row=row;gate_resource=r;
             logmsg("v04 native entrance enabled");
@@ -224,53 +236,37 @@ static int recruit(void){
 }
 #include "commands.h"
 static void reset(void){
+    restore_room_command();
     restore_commands();
     restore_staff();
     clear_bath();changing=invisible=0;
-    phase=STOCK;branch=0;pending=in_pool=stable=0;
+    phase=STOCK;branch=0;in_pool=0;arriving_from_room=0;
     show=prompt=hide_weapon=0;loaded=0;
     logmsg("stock route restored");
-}
-static U quest_number(void){
-    U sq=get(QUEST),qd=sq?get(sq+0xa4):0;
-    return qd?get(qd+8):0;
-}
-static void boost(U pl){
-    if(!pending)return;
-    // The loading screen already has a player and valid-looking 100/100
-    // stats. Wait for sQuest's active phase and the live hunter flags used
-    // by Relink's quest actor checks before consuming the one-shot bonus.
-    U quest=get(QUEST),number=quest_number();
-    if(!pl||!quest||!number||get(quest+224)!=number||row_id(quest+80)!=2||
-       !row_id(pl+4)||get(pl+5064)!=0||!(get(pl+5068)&1u)){
-        stable=0;return;
-    }
-    U vt=get(pl),pd=get(pl+0x13c4);
-    if(!vt||get(vt+94*4)!=0x4a2444||!pd||get(pd+0x14c)>=15)return;
-    uint16_t hp[3]={0};
-    api->guest_read_bytes(api,pl+0x13d6,hp,6);
-    float sp[2]={real(pl+0x13e0),real(pl+0x13e4)};
-    if(!hp[0]||hp[1]<10||hp[1]>200||hp[0]>hp[1]||!(sp[1]>=150&&sp[1]<=1200))return;
-    if(++stable<3)return;
-    pending=0;
-    logmsg("onsen quest=%u active initial %u/%u %.0f/%.0f",number,hp[0],hp[1],sp[0],sp[1]);
-    uint16_t cap=140;
-    if(hp[1]<cap){
-        uint16_t more=cap-hp[1];
-        hp[0]+=more;hp[1]=cap;hp[2]=hp[2]<=cap-more?hp[2]+more:cap;
-        api->guest_write_bytes(api,pl+0x13d6,hp,6);
-    }
-    if(sp[1]<900){
-        sp[0]+=900-sp[1];sp[1]=900;
-        api->guest_write_bytes(api,pl+0x13e0,sp,8);
-    }
-    logmsg("onsen consumed %u/%u %.0f/%.0f",hp[0],hp[1],sp[0],sp[1]);
 }
 // Change view, projection and HUD marker view only during a Yukumo visit.
 typedef struct {float x,y,z,w;} V4;
 typedef struct {float fov; V4 eye,up,target;} Camera;
 
-static U have_door,return_blend,view_active;
+static U return_blend,view_active,stable_views,view_tick;
+
+// The south spawn camera can lag hundreds of units behind a sprinting
+// hunter. Check the entire native pose, once per update (three view hooks).
+static float landing_follow(const Camera *v,float x,float y,float z){
+    int close=fabsf(v->target.x-x)<24 && fabsf(v->target.z-z)<18 &&
+              fabsf(v->target.y-y-195)<35 && fabsf(v->eye.x-x)<40 &&
+              fabsf(v->eye.y-y-200)<40 && fabsf(v->eye.z-z-500)<18 &&
+              fabsf(v->fov-57)<2;
+    if(!close||z<1070||return_to_gate){
+        stable_views=0;
+        return 0;
+    }
+    if(view_tick!=ticks){
+        view_tick=ticks;
+        if(stable_views<16)stable_views++;
+    }
+    return ease((stable_views-5.f)/11.f)*ease((z-1070)/150);
+}
 
 static _Thread_local Camera saved;
 static _Thread_local U changed;
@@ -287,18 +283,29 @@ static void camera_before(RmCallHandle *c,const RmHostApi *a,void *user){
     if(!view_active){
         // Vanilla clamps the village camera to the foot of the stairs.
         if(phase!=STOCK)return;
-        if(return_blend&&(z>1500||z< -550)){x=-782;y=-874;z=-356;}
-        float w=ease((1200-z)/515);
-        if(w<=0)return;
+        if(return_to_gate){x=-782;y=-874;z=-356;}
+        // On leaving the guild GU can retain the *south village spawn*
+        // as its target until the last step. Blend in player space to
+        // v04's measured landing pose, never to the stale spawn camera.
         float top=ease((210-z)/455);
-        float ex=x*.89f-91+top*(-.84f*x-751),ey=y+176+12*top,ez=z+448-96*top;
-        t.eye.x+=(ex-t.eye.x)*w;
-        t.eye.y+=(ey-t.eye.y)*w;
-        t.eye.z+=(ez-t.eye.z)*w;
-        t.target.x+=(x+top*(-820-x)*.30f-t.target.x)*w;
-        t.target.y+=(y+164-49*top-t.target.y)*w;
-        t.target.z+=(z-t.target.z)*w;
-        t.fov+=(51-t.fov)*w;
+        float stairs=ease((1120-z)/690);
+        float follow=landing_follow(&saved,x,y,z);
+        float dx=(-.11f*x-91+top*(-.84f*x-751))*stairs;
+        t.eye=(V4){x+dx,y+200+stairs*(-24+12*top),z+500-stairs*(52+96*top),saved.eye.w};
+        t.target=(V4){x+top*(-820-x)*.30f,y+195-stairs*(31+49*top),z,saved.target.w};
+        // The camera passes directly through the hanging bath sign at
+        // z=910. Ease under its lower corner, without moving the prop.
+        float arch=ease((z-175)/235)*ease((765-z)/225);
+        t.eye.y-=72*arch;
+        t.target.y-=13*arch;
+        t.fov=57-6*stairs;
+        t.eye.x+=follow*(saved.eye.x-t.eye.x);
+        t.eye.y+=follow*(saved.eye.y-t.eye.y);
+        t.eye.z+=follow*(saved.eye.z-t.eye.z);
+        t.target.x+=follow*(saved.target.x-t.target.x);
+        t.target.y+=follow*(saved.target.y-t.target.y);
+        t.target.z+=follow*(saved.target.z-t.target.z);
+        t.fov+=follow*(saved.fov-t.fov);
         t.up=(V4){0,1,0,saved.up.w};
         if(!a->guest_write_bytes(a,cam+60,&t,sizeof t))changed=cam;
         return;
@@ -376,6 +383,24 @@ static int play_clip(U pl,U code,float blend,float start,float speed){
 #include "native_poses.h"
 #include "bath.h"
 #include "scenery.h"
+// Keep the curtain trigger south of the attendant's conversational area.
+static int by_curtain(float x,float z){
+    return x>893&&x<1120&&z>516&&z<686;
+}
+static int enter_yukumo(U area,int from_room){
+    if(!recruit()){
+        logmsg("NPC table mismatch, keeping stock route");
+        return 0;
+    }
+    restore_room_command();
+    gate_zone(0);
+    gate_camera=return_blend=stable_views=0;
+    logmsg("Yukumo staff ready");
+    loaded=0;branch=1;since=ticks;phase=ARRIVING;
+    arriving_from_room=from_room;
+    put(area+0x2f0,0);put(area+0x398,1);
+    return 1;
+}
 static void frame(RmCallHandle *call,const RmHostApi *a, void *user){
     ticks++;
     if(!ready){
@@ -388,26 +413,25 @@ static void frame(RmCallHandle *call,const RmHostApi *a, void *user){
     U key=pad?get(pad+0x6bfc):0;
     U q=area?get(area+0x398):0;
     U mode=area?get(area+0xb8):0;
-    if(phase==HALL&&town==0&&mode==1&&pl&&!q)village_command(pl,changing||busy?NONE:prompt);
     prompt=show=0;
     view_active=phase==HALL&&town==0&&mode==1&&pl;
     hide_weapon=view_active&&in_pool;
     if(town!=4||phase!=STOCK||network_up()){
         gate_camera=0;
         gate_zone(0);
-        if(town!=4||network_up())return_blend=0;
+        return_blend=stable_views=0;
     }
     ULONGLONG now=GetTickCount64();
-    if(now>news_until)message=0;
     if(view_active&&!q)animate_stage(now);
     else if(phase!=HALL)vb_address=0;
 
     if(network_up()){
-        return_to_gate=have_door=0;
+        restore_room_command();
+        return_to_gate=arriving_in_room=0;
         if(phase!=STOCK)reset();
         return;
     }
-    if(return_to_gate&&town==4&&have_door&&!return_blend)return_blend=ticks;
+    if(return_to_gate&&town==4&&!return_blend)return_blend=1;
     if(phase==ARRIVING){
         if(town==0 && loaded==7){phase=HALL;logmsg("Yukumo loaded");}
         else if((town!=4&&town!=0)||ticks-since>1800)reset();
@@ -416,48 +440,85 @@ static void frame(RmCallHandle *call,const RmHostApi *a, void *user){
     if(phase==HALL){
         if(q==1&&town==0&&area&&get(area+0xb8)==1){reset();return;}
         if(town==255){
-            restore_commands();clear_bath();phase=HUNT;since=ticks;in_pool=0;stable=0;
-            logmsg("leaving for quest, onsen=%u",pending);
+            restore_commands();clear_bath();phase=HUNT;since=ticks;in_pool=0;
+            logmsg("leaving for quest");
         }else if(town!=0){reset();return;}
     }
     if(phase==HUNT){
         if(town==255){
-            boost(pl);
             if(!gc && ticks-since>3600)reset();
             return;
         }
         if(town!=0){reset();return;}
-        phase=HALL;pending=0;logmsg("returned from quest");
+        phase=HALL;logmsg("returned from quest");
     }
-    if(!area||!pl||mode!=1||q)return;
+    if(!area||!pl||mode!=1||q){
+        restore_room_command();
+        return;
+    }
     float x=real(pl+64),y=real(pl+68),z=real(pl+72);
     busy=(get(area+0x2c8)&0x100)!=0;
     if(return_to_gate){
-        if(ticks-return_to_gate>900||(town!=4&&town!=0)) return_to_gate=0;
+        if(ticks-return_to_gate>900||(town!=4&&town!=0))return_to_gate=return_blend=0;
         else if(town==4&&z>3500&&y< -1800){
             move(pl,-782,-874,-356);
-            return_blend=have_door?ticks:0;
-            logmsg("returned to door, camera=%u",have_door);
+            // GU rebuilds the pose from its current and target yaw each
+            // tick. Set both once on spawn, then leave steering to the pad.
+            face(pl,0);
+            return_blend=1;stable_views=0;
+            logmsg("returned to door, facing village");
             return_to_gate=0;
             return;
         }
     }
-    if(phase==STOCK&&town==4){
-        gate_camera=x>-1210&&x< -518&&z> -550&&z<1200&&y> -1510;
-        gate_zone(gate_camera&&z<330);
-        if(gate_camera)have_door=1;
-        return_blend=0;
-    }
-    if(ticks-walk>3)return;
-    if(!busy&&phase==STOCK&&town==4&&gate_row&&
-       (x+810)*(x+810)+(z+480)*(z+480)<=184*184){
-        if(key&A){
-            if(!recruit()){logmsg("NPC table mismatch, keeping stock route");return;}
-            gate_zone(0);gate_camera=return_blend=0;
-            logmsg("Yukumo staff ready");loaded=0;branch=1;since=ticks;phase=ARRIVING;
-            put(area+0x2f0,0);put(area+0x398,1);
-            logmsg("gate requested %.0f %.0f",x,z);
+    if(arriving_in_room){
+        if(ticks-arriving_in_room>900||(town!=0&&town!=4))arriving_in_room=0;
+        else if(town==4&&fabsf(x-3349)<14&&fabsf(z-5996)<14){
+            move(pl,room_spawn[0],room_spawn[1],room_spawn[2]);
+            face(pl,0);
+            arriving_in_room=0;
+            logmsg("Yukumo home arrival at the red curtain");
+            return;
         }
+    }
+    if(arriving_from_room&&phase==HALL&&town==0&&fabsf(x-681)<90&&fabsf(z-639)<115){
+        move(pl,hall_room_spawn[0],hall_room_spawn[1],hall_room_spawn[2]);
+        face(pl,0x4000);
+        arriving_from_room=0;
+        logmsg("Yukumo hall arrival at the green curtain");
+        return;
+    }
+    if(arriving_from_room&&ticks-since>900)arriving_from_room=0;
+    if(phase==STOCK&&town==4){
+        gate_camera=x>-1210&&x< -425&&z> -550&&z<1260&&y> -1510;
+        gate_zone(gate_camera&&z<330);
+        if(gate_camera&&z<1000)return_blend=1;
+        if(!gate_camera&&!return_to_gate&&return_blend&&
+           (stable_views>=16||z>2700||z< -550||x< -2100||x>550)){
+            logmsg("landing handoff after %u stable views at %.0f %.0f",stable_views,x,z);
+            return_blend=stable_views=0;
+        }
+    }
+    // The red curtain is clear of the original house exit and to the
+    // left of the housekeeper's usual interaction point.
+    if(phase==STOCK&&town==4&&!busy&&ticks-walk<=3&&
+       x>3375&&x<3500&&y>-2&&y<52&&z>5220&&z<5380&&room_command(x,y,z)){
+        show=1;prompt=ROOM_EXIT;
+        if((key|bath_keys)&A){
+            bath_keys=0;
+            enter_yukumo(area,1);
+        }
+        return;
+    }
+    restore_room_command();
+    if(phase!=HALL)bath_keys=0;
+    if(ticks-walk>3){
+        if(view_active)village_command(pl,NONE);
+        return;
+    }
+    if(!busy&&phase==STOCK&&town==4&&gate_row&&
+       (x+729)*(x+729)+(z+480)*(z+480)<=237*237){
+        if((key&A)&&enter_yukumo(area,0))logmsg("gate requested %.0f %.0f",x,z);
     }
     if(phase!=HALL||town!=0)return;
     show=1;
@@ -470,16 +531,20 @@ static void frame(RmCallHandle *call,const RmHostApi *a, void *user){
             logmsg("appearance owner changed to %s",outfit?"wardrobe":"bath");
         }
     }
-    if(busy){bath_keys=0;return;}
+    if(busy){bath_keys=0;village_command(pl,NONE);return;}
     key|=bath_keys;bath_keys=0;
     // Hunter Wardrobe's L + D-pad combinations are not spring gestures.
     if(pad&&(get(pad+0x6bf4)&LKEY)&&(key&(UP|DOWN|LEFT|RIGHT)))key&=~(UP|DOWN|LEFT|RIGHT|LKEY);
     if(changing){advance_change(pl,now);return;}
-    if(in_pool){bath_frame(pl,key,x,y,z);return;}
-    if(x<280&&z>78&&z<486){
+    if(in_pool)bath_frame(pl,key,x,y,z);
+    else if(x<310&&z>110&&z<455){
         prompt=PREPARE;
-        if(key&A){put(area+0x2f0,2);put(area+0x398,0xc);reset();logmsg("Yukumo home");}
-    }else if(x>825&&x<1140&&z>289&&z<706){
+        if(key&A){
+            put(area+0x2f0,2);put(area+0x398,0xc);reset();
+            arriving_in_room=ticks;
+            logmsg("Yukumo home");
+        }
+    }else if(by_curtain(x,z)){
         prompt=BATH;
         if(key&A)change_clothes(pl,1);
     }else if(x>380&&x<967&&z>718){
@@ -488,21 +553,18 @@ static void frame(RmCallHandle *call,const RmHostApi *a, void *user){
             put(area+0x2f0,2);put(area+0x398,0xb);reset();return_to_gate=ticks;
         }
     }
+    if(phase==HALL)village_command(pl,changing||seated?NONE:prompt);
 }
-#include "hud.h"
 static void *sym(const char *n){return (void*)GetProcAddress(GetModuleHandleW(NULL),n);}
 RM_NATIVE_EXPORT int rmod_init(const RmHostApi *a){
     api=a;
     if(!a||!RM_HOST_HAS_FIELD(a,last_error)||!a->guest_call_fp||a->game_base(a)!=0x200000)return -1;
     if(get(0xb54640)!=0xe92d4ff0||get(0x47b34c)!=0xe92d41f0||get(0x47b354)!=0xe1a06000)return -2;
-    RmHudAddFn add_hud=(RmHudAddFn)sym("rm_native_hud_add");
     reg_service=(void*)sym("hle_register");delegate=(void*)sym("guest_call");
     interface_query=(void*)sym("rm_native_query_interface");
     network_up=(void*)sym("ldn_net_up");
-    if(!network_up||!add_hud||!reg_service||!delegate)return -3;
-    RmHudSpec spec={sizeof spec,1,hud,NULL};
+    if(!network_up||!reg_service||!delegate)return -3;
     int h;
-    if(add_hud(a,&spec,&h))return -4;
     if(a->hook_add_addr(a,0x992728,RM_HOOK_BEFORE,0,walking,NULL,0,&h))return -5;
     if(a->hook_add(a,"game.update",RM_HOOK_AFTER,0,frame,NULL,0,&h))return -6;
     const U view[]={0x21c33c,0x21c358,0x21c380};
@@ -516,7 +578,7 @@ RM_NATIVE_EXPORT int rmod_init(const RmHostApi *a){
     if(a->hook_add_addr(a,0x352960,RM_HOOK_AROUND,0,supply,NULL,0,&h))return -11;
     if(a->hook_add_addr(a,0x5de4b0,RM_HOOK_BEFORE,0,gameplay,NULL,0,&h))return -12;
     if(a->hook_add_addr(a,0xb54640,RM_HOOK_AROUND,0,keep_clip,NULL,0,&h))return -14;
-    logmsg("Yukumo hall 0.6.0 ready");
+    logmsg("Yukumo hall 0.9.1 ready");
     return 0;
 }
-RM_NATIVE_EXPORT void rmod_shutdown(void){restore_commands();if(hint_mem)api->guest_free(api,hint_mem);free_poses();restore_offset();restore_staff();release_stream();}
+RM_NATIVE_EXPORT void rmod_shutdown(void){restore_room_command();restore_commands();if(hint_mem)api->guest_free(api,hint_mem);free_poses();restore_offset();restore_staff();release_stream();}

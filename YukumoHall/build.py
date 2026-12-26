@@ -1,6 +1,6 @@
 """Build a Relink RomFS overlay using the two local games as inputs."""
 import argparse
-import village,details
+import village
 from pathlib import Path
 from collections import defaultdict
 import sys
@@ -45,6 +45,25 @@ def compose(parts,tracks):
         if p.tex in (13,17,31,59,44):
             shader = 47
         tex=p.tex
+        strips=p.strips
+        if p.mesh==29:
+            # P008_DEI carries the original painted light across the arch,
+            # threshold and carpet. Keep the west curtain's existing shading.
+            light=[]
+            shade=[]
+            for strip in strips:
+                first,count,_=strip
+                q=p.xyz[first:first+count]
+                target=light if q[:,0].min()>250 and q[:,2].max()<-420 else shade
+                target.append(strip)
+            if light:
+                exposed=color.copy()
+                exposed[:,:3]=np.clip(p.rgba[:,:3]*.99+[3,0,-9],0,210)
+                exposed[:,3]*=np.where(p.xyz[:,1]<25,.38,.29)
+                lit=v.copy()
+                lit[p.xyz[:,1]<14,1]+=2.8
+                groups['daylight',47].append((lit,np.full_like(p.uv,.5),exposed,light))
+            strips=shade
         if p.mesh in (24,27,28,29,36,46,127):
             # P3 uses untextured diffuse polygons in these groups.
             tex,shader=69,47
@@ -76,8 +95,21 @@ def compose(parts,tracks):
             v[:,2]-=23 if p.mesh in (128,129,131,132,134) else 0
             color[:,3]*=.79
         if shader==17 and 17<=p.mesh<136:shader=1015
+        if shader==55 and p.mesh in (18,25,26,37,40,60,63,66):shader=1027
+        if p.mesh==184:
+            # Retain the parasol in the scene but let it fade at the
+            # one crossing where its post can hide the player.
+            shader=47
+        if p.mesh==2:
+            # The PSP cloud strip fades out with vertex alpha. An opaque
+            # pass cuts the ridgeline off along the edge of the strip.
+            shader=47
+            color[:,3]*=.66
+        if p.mesh in (1,4,8,9):
+            color[:,:3]=color[:,:3]*[.83,.958,1.055]+[1,3,8]
         tracks[id(v)]=p.mesh
-        groups[tex,shader].append((v,p.uv,color,p.strips))
+        if strips:
+            groups[tex,shader].append((v,p.uv,color,strips))
     # The PSP renderer uses additive highlights. Move each luminous
     # core just outside the shell so it survives GU's depth test.
     src=next(q for q in parts if q.mesh==128)
@@ -141,7 +173,7 @@ def emit_tracks(path,groups,tracks):
     for (tex,_),batch in groups.items():
         for xyz,*_ in batch:
             m=tracks.get(id(xyz),190 if tex=='mist' else -1)
-            if m in pivot or m in (2,5,6,7,33,117,118,119,190) or 136<=m<=182 or m>=191:
+            if m in pivot or m in (2,5,6,7,33,117,118,119,190) or 136<=m<=182 or m==184:
                 lamp,x,y,z=pivot.get(m,(0,0,0,0))
                 rows.append('{%d,%d,%d,%d,%.4ff,%.4ff,%.4ff},'%(first,len(xyz),m,lamp,x,y,z))
             first+=len(xyz)
@@ -166,11 +198,21 @@ def build(package,ge,arc,texcodec,lighting_arc,header):
     sparks[:,:,3]=sparks[:,:,0]
     sparks[:,:,:3]=[255,185,82]
     textures[18]=sparks
+    # Preserve the mountain cutout. Cool the most distant ridge toward
+    # the horizon and retain the warmer, higher-contrast autumn foreground.
+    textures=dict(enumerate(textures))
+    textures['daylight']=np.full((16,16,4),255,dtype=np.uint8)
+    for key,strength in ((5,.54),(6,.21),(7,.26),(1,.19)):
+        layer=textures[key].copy()
+        rgb=layer[:,:,:3].astype(float)
+        haze=np.array([151.,188.,207.])
+        blend=strength*(.90+.22*np.linspace(0,1,len(layer))[:,None,None])
+        layer[:,:,:3]=rgb*(1-blend)+haze*blend
+        textures[key]=layer
     tracks={}
     groups = compose(parts,tracks)
     groups,textures = atlas(groups,textures)
-    y_mrl=spring.surface(lighting_arc,groups,textures,texcodec)
-    details.add(groups,textures,tracks,(args.romfs/"nativeNX/arc/player/quest/com.arc").read_bytes(),texcodec)
+    y_mrl=spring.surface(lighting_arc,groups,textures,texcodec,tracks)
     emit_tracks(header,groups,tracks)
     slots = gu.texture_slots(stock[gu.STAGE,gu.MRL])
     print(len(textures),'TEX needed,',len(slots),'available')
@@ -210,8 +252,9 @@ if __name__=='__main__':
     dest=args.out/'runtime_mods/yukumo-hall'
     dest.mkdir(parents=True,exist_ok=True)
     root=args.romfs/'nativeNX/arc'
-    (dest/'actors.arc').write_bytes(layout.npcs((root/'npc/v00.arc').read_bytes(),(root/'npc/v04.arc').read_bytes(),p3_motion.staff(args.motion.parent,texcodec)))
+    (dest/'actors.arc').write_bytes(layout.npcs((root/'npc/v00.arc').read_bytes(),(root/'npc/v04.arc').read_bytes(),p3_motion.staff(args.motion.parent,texcodec),root,texcodec))
     (dest/'actions.arc').write_bytes(layout.actions((root/'village/v00/v00.arc').read_bytes()))
+    (dest/'landing.arc').write_bytes(village.clear_landing((root/'npc/v04.arc').read_bytes()))
     (dest/'village.arc').write_bytes(village.build((root/'village/v04/a00.arc').read_bytes()))
     (dest/'hall.arc').write_bytes(data)
     sound.dialogue(root.parent,dest)

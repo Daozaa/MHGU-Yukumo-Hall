@@ -5,16 +5,47 @@ import gu
 
 V4=r'stage\v04\v04a00\v04a00'
 
-def surface(scene,groups,textures,codec):
+def ripple_mesh(xyz,uv,color,strips,steps=5):
+    """Uniform barycentric subdivision keeps both banks and shared edges joined."""
+    weights=[]
+    for row in range(steps):
+        strip=[]
+        for col in range(steps-row+1):
+            strip.append([steps-row-col,col,row])
+            if row+col<steps:strip.append([steps-row-col-1,col,row+1])
+        weights.append(np.array(strip,dtype=float)/steps)
+    samples=[]
+    spans=[]
+    base=0
+    vertices=np.column_stack([xyz,uv,color])
+    for first,n,flip in strips:
+        for j in range(n-2):
+            tri=vertices[first+j:first+j+3]
+            for w in weights:
+                samples.append(w@tri)
+                spans.append((base,len(w),bool(flip)^(j%2==0)))
+                base+=len(w)
+    a=np.concatenate(samples)
+    return a[:,:3].copy(),a[:,3:5],a[:,5:],spans
+
+
+def surface(scene,groups,textures,codec,tracks):
     raw=dict(gu.read_arc(scene))
     # Reuse the dappled water's own UV scale on the imported pool.
     surface_mesh=[]
     for xyz,uv,color,strips in groups.pop((44,47)):
-        c=np.tile([75.,84.,94.,0.],(len(xyz),1))
-        c[:,3]=np.minimum(75.,color[:,3]*.79)
+        c=np.tile([77.,90.,101.,0.],(len(xyz),1))
+        c[:,3]=np.minimum(119.,color[:,3]*.95)
         xyz=xyz.copy()
         xyz[:,1]-=np.maximum(0,1.-color[:,3]/60.)*18
-        surface_mesh.append((xyz,uv*.235,c,strips))
+        water=ripple_mesh(xyz,uv*.285,c,strips)
+        tracks[id(water[0])]=163
+        surface_mesh.append(water)
+    for j,part in enumerate(groups[69,47]):
+        if tracks.get(id(part[0]))==164:
+            shimmer=ripple_mesh(*part)
+            tracks[id(shimmer[0])]=164
+            groups[69,47][j]=shimmer
     groups[44,1013]=surface_mesh
     # These strips are taken from the village's kemuri group. Keep the
     # original UVs, wind direction and world-space depth test.
@@ -53,8 +84,9 @@ def surface(scene,groups,textures,codec):
                 image[:,:,3]=np.clip(alpha*1.13,0,255)
                 image[:,:,:3]=np.clip(image[:,:,:3].astype(float)*.55+137,0,255)
             else:
-                image[:,:,3]=122
+                image[:,:,3]=148
                 image[:,:,:3]=np.clip(image[:,:,:3]*np.array([.83,.77,.89])+[6,13,21],0,255)
             tex=codec.encode_tex(image,0x17)
         textures[i]=tex
     return raw[V4,gu.MRL]
+

@@ -71,7 +71,7 @@ def materials(template, keys, names, yukumo):
         src=yukumo if shader>=1000 else template
         h=list(unpack_from('<15I',src,unpack_from('<I',src,24)[0]+60*(shader%1000)))
         block=bytearray(src[h[13]:h[13]+h[2]])
-        if shader==1015:
+        if shader in (1015,1027):
             # Village opaque shader with the live shadow map sampler.
             assert h[2]==800 and unpack_from('<I',block,264)[0]==0x385dcdc3
             pack_into('<I',block,124,i+1)
@@ -136,14 +136,17 @@ def model(template, groups):
             norms /= np.maximum(np.linalg.norm(norms,axis=1)[:,None],0.000001)
             v = np.empty((len(xyz),24),dtype='u1')
             v[:,:12] = xyz.astype('<f4').view('u1').reshape(-1,12)
-            v[:,12:15] = (norms*127).round().astype('i1').view('u1')
-            v[:,15] = 255
+            # Stage declaration 0x207d603b stores a biased 10:10:10:2
+            # normal. Only the skinned character format uses signed bytes.
+            x,y,z=((norms+1)*511).round().astype('<u4').T
+            packed=(x|(y<<10)|(z<<20)|0xc0000000).astype('<u4')
+            v[:,12:16]=packed.view('u1').reshape(-1,4)
             v[:,16:20] = np.ascontiguousarray(uv,dtype='<f2').view('u1').reshape(-1,4)
             v[:,20:24] = np.clip(color,0,255).astype('u1')
             vb.extend(v.tobytes())
         end = len(vb)//24
         assert end < 65535
-        records += pack('<2HBH5B6I4B2HI',0xe4c1 if key[1] in (1013,1030) else 0xe5c5,end-start,0,i*16,255,1,1 if key[1]==1013 else 0,24,4,
+        records += pack('<2HBH5B6I4B2HI',0xe5c5 if key[1] in (1015,1027) else 0xe4c1,end-start,0,i*16,255,1,1 if key[1]==1013 else 0,24,4,
                         start,0,0x207d603b,first,len(ib)//2-first-1,0,0,1,i+1,0,start,end-1,0)
         pos = np.concatenate([q[0] for q in batch])
         center = (pos.max(0)+pos.min(0))*.5

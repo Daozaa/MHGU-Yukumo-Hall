@@ -47,28 +47,14 @@ def actor_textures(raw):
 
 
 def staff(root,codec):
-    from PIL import Image
     def raw(i):return actor_textures((root/str(i)).read_bytes())
-    blue,red,cat,elder=raw(4086),raw(4090),raw(4089),raw(4087)
-    # The hall face uses a shared half-texture. The office uniforms occupy
-    # different pages on PSP but use the same UV islands as the GU models.
-    images={302:blue[0],303:red[4][:,64:],323:np.hstack([cat[1],cat[0]]),
-            324:elder[0],'face':red[5][:,:32]}
-    # The 302 office robe takes its red pigment from the original actor
-    # instance. Bake the dye only into the neutral fabric of the service copy.
-    robe=images[302].astype(float)
-    y,x=np.indices(robe.shape[:2])
-    cloth=((y<39)&(x<40))|((y>=90)&(y<108)&(x<49))
-    cloth&=(np.ptp(robe,axis=2)<45)
-    l=robe.mean(2)[cloth]
-    robe[cloth]=np.stack([np.minimum(242,l*1.25+51),l*.115+3,l*.12+6],axis=1)
-    images[302]=robe.astype('uint8')
+    cat,elder=raw(4089),raw(4087)
+    images={323:np.hstack([cat[1],cat[0]]),324:elder[0]}
     result={}
     for key,image in images.items():
-        if key in (302,303):
-            image=np.asarray(Image.fromarray(image).resize((128,256),Image.Resampling.LANCZOS))
         rgba=np.dstack((image,np.full(image.shape[:2],255,dtype='u1')))
         result[key]=codec.encode_tex(rgba,0x17)
+    result["seated"]=actor_parts((root/"4086").read_bytes())[3]
     return result
 
 
@@ -130,7 +116,7 @@ def rotate(angles):
     return np.column_stack((u*b*c-a*v*w,a*v*c+u*b*w,a*b*w-u*v*c,a*b*c+u*v*w))
 
 
-def sample(blob):
+def sample(blob,clerk=False):
     d=curves(blob)
     if unpack_from('<I',blob)[0]!=21:raise ValueError('Expected hunter skeleton')
     end=max(int(v[:,1].max()) for v in d.values())
@@ -144,6 +130,10 @@ def sample(blob):
     # GU has no waist parent on the legs. Its COG carries the P3 waist
     # rotation. Remove that rotation from the first spine joint.
     q={i:rotate(vec(i,8)) for i in range(1,21)}
+    if clerk:
+        # Office staff retain both COG and WST, unlike the player rig.
+        mapping=(1,2,3,12,13,4,5,6,7,8,9,10,11,14,15,16,17,18,19,20)
+        return t,pos,{j:q[k] for j,k in enumerate(mapping)}
     mapping=(14,2,3,12,13,4,5,6,7,8,9,10,11,None,15,16,17,18,19,20)
     rot={i:q[b] for i,b in enumerate(mapping) if b is not None}
     rot[0]=multiply(q[1],q[14])
@@ -152,18 +142,23 @@ def sample(blob):
 
 
 def to_lmt(blob,loop):
-    t,pos,rot=sample(blob)
+    return encode_lmt(sample(blob),0 if loop else -1)
+
+
+def encode_lmt(motion,loop_start):
+    t,pos,rot=motion
     dt=np.diff(t,append=t[-1]).astype('uint64')
     count=len(rot)+2
     buf=bytearray(64+36*count)
-    pack_into('<IIIi',buf,0,64,count,int(t[-1])+1,0 if loop else -1)
+    pack_into('<IIIi',buf,0,64,count,int(t[-1])+1,loop_start)
     pack_into('<fI',buf,44,1.,0x800000)
     def track(index,kind,prop,bone,base,stream=b'',bounds=0):
         off=len(buf) if stream else 0
         buf.extend(stream)
         pack_into('<4BfII4fI',buf,64+index*36,kind,prop,0,bone,1.,len(stream),off,*base,bounds)
     track(0,1,4,255,[0,0,0,1])
-    for i,(bone,q) in enumerate(rot.items(),1):
+    for i,(bone,track_keys) in enumerate(rot.items(),1):
+        q=track_keys.copy()
         # 4 signed 14-bit quaternion members and one duration byte.
         assert np.allclose((q*q).sum(1),1.)
         signs=np.where((q[:-1]*q[1:]).sum(1)<0,-1,1)
@@ -179,6 +174,57 @@ def to_lmt(blob,loop):
     values=np.rint(255*(pos-lo)/np.maximum(scale,.0001))
     track(count-1,5,1,0,[*pos[0],1],np.column_stack((values,dt)).astype('u1').tobytes(),bounds)
     return bytes(buf)
+
+
+def blend_clips(clips,blend_frames=12):
+    """Join source clips with eased translations and shortest-arc rotations."""
+    time,pos,rot=clips[0]
+    rot=dict(rot)
+    starts=[int(time[0])]
+    for next_time,next_pos,next_rot in clips[1:]:
+        start=int(time[-1])+blend_frames
+        starts.append(start)
+        middle=np.arange(2,blend_frames,2,dtype=float)
+        weights=(middle/blend_frames)[:,None]
+        weights=weights**2*(3-2*weights)
+        time=np.concatenate((time,time[-1]+middle,start+next_time))
+        pos=np.concatenate((pos,(1-weights)*pos[-1]+weights*next_pos[0],next_pos))
+        for bone,track_keys in rot.items():
+            a,b=track_keys[-1],next_rot[bone][0]
+            if a@b<0:b=-b
+            transition=(1-weights)*a+weights*b
+            transition/=np.linalg.norm(transition,axis=1,keepdims=True)
+            rot[bone]=np.concatenate((track_keys,transition,next_rot[bone]))
+    return (time,pos,rot),starts
+
+
+def seated_vendor(bank,motions):
+    """Use the P3 greeting and return once, then loop only seated idle."""
+    src={slot:sample(data,clerk=True) for group,slot,data in clips(motions)
+         if group==0 and slot in (50,51,54)}
+    idle=src[50]
+    # The GU shop holds slot 22 for as long as its menu is open. The
+    # loop begins after the P3 greeting (51) and its seated return (54).
+    neutral=(idle[0][:1],idle[1][:1],{bone:q[:1] for bone,q in idle[2].items()})
+    greeting,starts=blend_clips((neutral,src[51],src[54],idle))
+    data_by_slot={21:encode_lmt(idle,0),22:encode_lmt(greeting,starts[-1])}
+    for slot,data in data_by_slot.items():
+        assert bank[:4]==b'LMT\0' and len(bank)%4==0
+        old=unpack_from('<I',bank,8+4*slot)[0]
+        assert old and unpack_from('<I',bank,old+4)[0]==21
+        # Preserve the resident GU event table and its single reference.
+        event=unpack_from('<I',bank,old+52)[0]
+        base=len(bank)
+        count=unpack_from('<I',data,4)[0]
+        buf=bytearray(data)
+        for off in [0]+[64+j*36+field for j in range(count) for field in (12,32)]:
+            addr=unpack_from('<I',buf,off)[0]
+            if addr:pack_into('<I',buf,off,addr+base)
+        pack_into('<I',buf,52,event)
+        pack_into('<I',bank,8+4*slot,base)
+        bank.extend(buf)
+        bank.extend(bytes(-len(bank)%16))
+    return bank
 
 
 def write_header(motion,path):

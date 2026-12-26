@@ -4,7 +4,7 @@ from struct import pack, pack_into, unpack_from
 from math import hypot
 import numpy as np
 import zlib
-import gu
+import gu,p3_motion
 
 S = 1.14
 ORIGIN = (1380., -78., 73.)
@@ -28,6 +28,10 @@ def floor_sbc(raw,scene):
     # omit three downward facing rock overhangs at the back of the pool.
     src=src[(src['flags']!=4)&(src['norm'][:,1]>0)]
     tris=src['v'].astype(float)*S+ORIGIN
+    # The PSP walk mesh rides above the cobbles and carpets. Lower the
+    # contact surface a little under the imported hall. The transition to
+    # the natural stone steps on the pool bank stays continuous.
+    tris[:,:,1]-=np.clip((2100-tris[:,:,0])/850,0,1)*8.5
     if len(tris)%2: tris=np.concatenate((tris,tris[-1:]))
     v,indices=np.unique(tris.reshape(-1,3).astype('<f4'),axis=0,return_inverse=True)
     indices=indices.reshape(-1,3)
@@ -69,11 +73,11 @@ def boundaries(scene):
         return [corner(i,j) for i,j in zip(ids,ids[1:])]
     hall=chain(34,68,24,42,2,138,136,134)
     hall+=[(301,-653),(490,-918)]+chain(18,58,56,26,16,98,74,36,72,22)
-    hall+=[(-258,345),(-282,527),(-386,574)]+chain(120,20,12,80,34)
+    hall+=[(-238,345),(-238,542),(-386,574)]+chain(120,20,12,80,34)
     # West end of the bath, around the attendant and the changing curtain.
-    pool=[(-207,405),(26,405)]+chain(4,100,110,102,52,112)
+    pool=[(20,413),(50,413)]+chain(4,100,110,102,52,112)
     pool+=[(825,125)]+chain(108,96,90,64,38,84,88,82,50,116,104,48)+[(639,618),(424,616)]+chain(92,8)
-    pool+=[(-207,540)]
+    pool+=[(20,540)]
     return pool,hall[:-1]
 
 
@@ -126,11 +130,12 @@ def source(arc):
             yield (name,t),bytearray(zlib.decompress(arc[off:off+n]))
 
 
-def npcs(arc,yukumo,staff):
-    pos={502:(-827,71,-288,41),503:(90,30,-715,0),
-         9:(-958,102,-163,60),520:(-126,162,218,45),
+def npcs(arc,yukumo,staff,root,codec):
+    import visitor
+    pos={502:(-827,24,-288,41),503:(69,54,-676,0),
+         9:(-958,102,-163,60),520:(-83,163,355,13),
          521:(-735,71,-390,35),524:(7900,-600,-400,307),
-         525:(7900,-600,-750,36),526:(7900,-600,600,134),
+         525:(7900,-600,-750,36),526:(-435,14,-556,12),
          701:(-517,0,372,30),805:(770,0,-630,325)}
     out={}
     for key,b in source(arc):
@@ -156,12 +161,21 @@ def npcs(arc,yukumo,staff):
             pack_into('<f',data,12,yaw)
             pack_into('<3f',data,30,*world(x,y,z))
         out[name,t]=data
+        if name==r'npc\mot\ykm_0':
+            # Keep the quest clerk's service ID. Reorder the Yukumo greeting
+            # and conversation clips for the guild's state indices.
+            assert data[:4]==b'LMT\0' and unpack_from('<H',data,6)[0]==104
+            bank=bytearray(data)
+            clips=np.frombuffer(bank,'<u4',104,8)
+            clips[[12,13,14,15,16,18]]=clips[[13,14,12,15,18,16]]
+            out[r'npc\mot\mtp_0',t]=p3_motion.seated_vendor(bytearray(bank),staff['seated'])
     # Use the Yukumo office staff in the two working service slots. The
     # archive loads the two original body textures before each corresponding
     # MRL. Both clerks can reference the first clerk's resident face texture.
     local=dict(gu.read_arc(yukumo))
     base=dict(gu.read_arc(arc))
-    for src,dst in ((302,502),(303,503)):
+    out.update(visitor.build(base,root,codec))
+    for src,dst in ((302,502),(302,503)):
         old=fr'npc\mod\npc{src}\npc{src}'
         new=fr'npc\mod\npc{dst}\npc{dst}'
         face=r'npc\mod\npc502\npc502_01_BM'
@@ -175,11 +189,30 @@ def npcs(arc,yukumo,staff):
         mrl=bytearray(local[old,gu.MRL])
         for k,path in enumerate((body,face)):
             pack_into('<64s',mrl,40+k*76,path.encode())
+        if src==302:
+            # Guild staff have no village dye. Set the uniform material's
+            # own tint and keep the original face and embroidered trim.
+            h=unpack_from('<I',mrl,24)[0]+60
+            flags=unpack_from('<I',mrl,h+24)[0]
+            block=unpack_from('<I',mrl,h+52)[0]
+            assert unpack_from('<3f',mrl,block+352)==(1.,1.,1.)
+            pack_into('<I',mrl,h+24,flags&~0x400000)
+            dye=(.025,.59,.70) if dst==502 else (.86,.026,.30)
+            pack_into('<3f',mrl,block+352,*dye)
         out[new,gu.MRL]=mrl
         out[new,gu.MOD]=local[old,gu.MOD]
-        out[body,gu.TEX]=staff[src]
-        if dst==502:out[face,gu.TEX]=staff['face']
-    for dst,src in ((502,302),(503,303)):
+        out[body,gu.TEX]=local[old+'_body_BM',gu.TEX]
+        if dst==502:out[face,gu.TEX]=local[old+'_face_BM',gu.TEX]
+    voice=r'sound\se\npc\npc526\wav\npc526_vo_talk_com01',0x79c47b59
+    # DSP ADPCM frames of silence. Preserve the sample count and metadata
+    # so the normal dialogue timing and sound resource loader still work.
+    clip=base[voice]
+    sample_size=unpack_from('<I',clip,8)[0]
+    assert sample_size==0x965 and len(clip)==0xa78
+    payload=0x78
+    assert sample_size <= len(clip)-payload < sample_size+256
+    out[voice]=clip[:payload]+bytes(len(clip)-payload)
+    for dst,src in ((502,302),(503,302)):
         for (path,kind) in base:
             if fr'sound\se\npc\npc{dst}\wav' in path and '_vo_' in path:
                 voice=fr'sound\se\npc\npc{src}\wav\npc{src}_vo_talk_com01'
@@ -204,3 +237,4 @@ def actions(arc):
         if i>=6:pack_into('<H',b,off+12,(22,4,1,2)[i-6])
     pack_into('<3f',b,368,*world(-690,0,458))
     return gu.write_arc({key:b})
+

@@ -35,3 +35,4 @@ def transfer(base,source):
             data[offset:offset+16]=pack('<4f',.555,.537,.527,0)
     assert len(data)==len(base) and data!=base
     return bytes(data)
+

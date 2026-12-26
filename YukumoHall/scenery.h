@@ -1,7 +1,7 @@
 // The generated spans refer exclusively to the stage produced by build.py.
 // No screen-space rendering. GU consumes the updated positions, per-vertex
 // colours and texture coordinates through its normal village render passes.
-typedef struct {float x,y,z; int8_t n[4]; _Float16 u,v; uint8_t c[4];} Vertex;
+typedef struct {float x,y,z; U normal; _Float16 u,v; uint8_t c[4];} Vertex;
 _Static_assert(sizeof(Vertex)==24,"Unexpected stage stride");
 typedef struct {U first,count,mesh,lamp; float x,y,z;} Track;
 #include "generated_motion.h"
@@ -9,6 +9,55 @@ static Vertex source[HALL_VERTICES];
 static U vb_address,stage_model;
 static ULONGLONG vb_start,last_update;
 static float fract(float x){return x-floorf(x);}
+// Capillary waves follow the two spillways. A moving hunter leaves a
+// decaying wake in world coordinates even after the camera comes to rest.
+typedef struct {float x,z,t,force;} Wake;
+static Wake rings[4];
+static U ring_index;
+static float last_step,previous_x,previous_z;
+static U immersed,last_posture;
+static void disturb(float t,float x,float y,float z){
+    U wet=in_pool&&!changing&&x>2200&&y< -116;
+    U posture=seated?1+action:0;
+    float dx=x-previous_x,dz=z-previous_z;
+    int step=(dx*dx+dz*dz>760&&t-last_step>.23f);
+    if(wet&&(!immersed||posture!=last_posture||step||t-last_step>1.76f)){
+        float force=(!immersed||posture!=last_posture)?1.45f:step?.95f:.36f;
+        rings[ring_index++%4]=(Wake){x,z,t,force};
+        previous_x=x;previous_z=z;last_step=t;
+    }
+    immersed=wet;last_posture=posture;
+}
+static void wave(Vertex *p,U layer,float t){
+    float x=p->x,z=p->z;
+    float a=.024f*x+.033f*z-2.13f*t,b=.038f*x-.019f*z+1.54f*t;
+    float h=.77f*sinf(a)+.61f*cosf(b);
+    float sx=.0185f*cosf(a)-.023f*sinf(b),sz=.0254f*cosf(a)+.0116f*sinf(b);
+    float crest=0;
+    for(U k=0;k<4;k++){
+        const Wake *w=rings+k;
+        float age=t-w->t;
+        if(!w->force||age<0||age>2.25f)continue;
+        float dx=x-w->x,dz=z-w->z,r=sqrtf(dx*dx+dz*dz+1);
+        float q=r-36-age*116;
+        if(fabsf(q)>=92)continue;
+        float force=w->force*ease(1-age/2.25f)*ease(1-fabsf(q)/92);
+        float ridge=force*cosf(.072f*q);
+        h+=2.7f*ridge;
+        float slope=-.195f*force*sinf(.072f*q)/r;
+        sx+=dx*slope;sz+=dz*slope;
+        crest+=fmaxf(0,ridge);
+    }
+    p->y+=h;
+    float k=511.f/sqrtf(1+sx*sx+sz*sz);
+    p->normal=0xc0000000u|(U)(511.5f-k*sx)|((U)(511.5f+k)<<10)|((U)(511.5f-k*sz)<<20);
+    float u=(layer==163?.021f:-.047f)*t,v=(layer==163?-.038f:.017f)*t;
+    p->u+=fract(u)+.008f*cosf(a)+sx*.08f;
+    p->v+=fract(v)+.009f*sinf(b)+sz*.08f;
+    float shine=1+.058f*h+crest*.44f;
+    for(U i=0;i<3;i++)p->c[i]=(uint8_t)fminf(255,p->c[i]*shine);
+    p->c[3]=(uint8_t)fminf(220,p->c[3]*(1+.37f*crest));
+}
 static void animate_stage(ULONGLONG now){
     if(now-last_update<31)return;
     last_update=now;
@@ -21,12 +70,13 @@ static void animate_stage(ULONGLONG now){
     if(!data||get(vb+0x14)!=sizeof source)return;
     if(data!=vb_address){
         if(rm_guest_buffer_read(api,data,source,sizeof source))return;
-        vb_address=data;vb_start=now;
+        vb_address=data;vb_start=now;immersed=0;memset(rings,0,sizeof rings);
         logmsg("P3 stage %u animated spans, %u vertices",(U)(sizeof tracks/sizeof *tracks),HALL_VERTICES);
     }
     U pl=player();
     float px=real(pl+64),py=real(pl+68),pz=real(pl+72);
     float t=(now-vb_start)*.001f;
+    disturb(t,px,py,pz);
     for(U k=0;k<sizeof tracks/sizeof *tracks;k++){
         const Track *g=&tracks[k];
         U m=g->mesh,i=g->lamp,torch=m<141?0:m<145?1:m<149?2:m<154?3:m<159?4:5;
@@ -70,7 +120,9 @@ static void animate_stage(ULONGLONG now){
             }else if(m>=166&&m<=175){
                 if(m==170)p.v-=fract(.39f*t);
                 else p.u+=fract(t*(1.22f+.11f*(m%4)));
-            }else if(m==164||(m>=117&&m<=119)){
+            }else if(m==163||m==164){
+                wave(&p,m,t);
+            }else if(m>=117&&m<=119){
                 p.u+=fract(t*.065f);
                 p.v-=fract(t*.034f);
             }else if(m>=176&&m<=182){
@@ -78,25 +130,9 @@ static void animate_stage(ULONGLONG now){
                 p.x+=58*sinf(t*2.2f+m);
                 p.z+=54*cosf(t*1.48f+m);
                 p.c[3]*=ease(fall*9)*ease((1-fall)*8);
-            }else if(m==191){
-                p.x+=px-681;
-                p.z+=pz-639;
-                p.y=py+3.8f;
-                if(invisible||py< -128)p.c[3]=0;
-            }else if(m>=200&&m<222){
-                if(recovery&&now-recovery<1820){
-                    U n=m-200;
-                    float life=((now-recovery)*.001f-.065f*(n%8))/1.25f;
-                    float alpha=ease(life*6)*ease((1-life)*2.2f);
-                    float a=n*2.39996f+life*1.16f,r=(40+43*life)*(n<10?.78f:1);
-                    float size=n<10?32:8+4*(n%3);
-                    float h=j&1?size:-size,v=j&2?-size:size;
-                    p.x=px+r*cosf(a)+h;
-                    p.y=py+34+life*178+(n%5)*9+v;
-                    p.z=pz+r*sinf(a)+.19f*h-.32f*v;
-                    p.c[0]=n<10?28:107;p.c[1]=159;p.c[2]=62;
-                    p.c[3]=(uint8_t)(alpha*(n<10?48:174));
-                }
+            }else if(m==184){
+                float crossing=ease((223-fabsf(px-1965))/112)*ease((pz-244)/123);
+                p.c[3]=(uint8_t)(p.c[3]*(1-.78f*crossing));
             }else if(m==190){
                 p.x+=24*sinf(.62f*t+k);
                 p.y+=12*sinf(t*.9f+k*1.6f);

@@ -85,6 +85,35 @@ def dialogue(root,dest):
                  130:'请先在集会所完成登记，\r\n再回来找我吧。',131:'欢迎来到结云集会浴场。\r\n今天想接什么任务？',132:'欢迎回来！\r\n要看看新到的委托吗？',
                  133:'慢慢挑吧，\r\n村里还有不少人等着您帮忙呢。',134:'辛苦啦，去泡个温泉吧。'},
            503:{0:'欢迎来到结云集会浴场！\r\n这里是“<COL FF0000FF>公会商店</COL>”。',14:'欢迎光临！\r\n要补充些出发用的道具吗？',16:'祝您一路平安！'}}
+    # Only update the bathhouse greeting. Leave the attendant's original
+    # village side quests, event controls and rewards intact.
+    lines[323]={0:'您好，猎人。\r\n欢迎来到结云集会浴场喵！',
+                1:'想泡温泉的话，\r\n请从旁边的绿帘子进去喵。',
+                2:'走进温泉，按<COL FF0000FF>A键</COL>就能坐下喵。\r\n慢慢享受吧！'}
+    # Preserve each native conversation condition. Pad the two-row
+    # conversations to three so a confirm advances exactly one sentence.
+    text=(Path(__file__).parent/'岛子乐.txt').read_text(encoding='utf-8-sig').splitlines()
+    assert len(text)==3 and all(text)
+    original=(root/'table/npc/script/npc_526_td.ntd').read_bytes()
+    count=unpack_from('<I',original,4)[0]
+    assert len(original)==8+count*37 and count==46
+    rows=bytearray()
+    first=True
+    for j in range(count):
+        at=8+j*37
+        assert unpack_from('<I',original,at)[0]==j and original[at+4] in (1,2)
+        if first:
+            condition=original[at+5:at+37]
+            for page in range(3):
+                rows+=pack('<IB32s',len(rows)//37,2 if page==2 else 1,
+                           condition if page==0 else bytes(32))
+        first=original[at+4]==2
+    assert first
+    n=len(rows)//37
+    ntd=original[:4]+pack('<I',n)+rows
+    import gu
+    (dest/'visitor.arc').write_bytes(gu.write_arc({(r'table\npc\script\npc_526_td',0x1a3e9cba):ntd}))
+    lines[526]=dict(enumerate(text*(n//3)))
     for i,changes in lines.items():
         raw=(root/f'chS/table/npc/script/npc_{i}_td_chS.gmd').read_bytes()
         count,_,length,name=unpack_from('<4I',raw,24)
@@ -92,11 +121,13 @@ def dialogue(root,dest):
         assert start+length==len(raw)
         items=raw[start:].decode('utf8').split('\0')
         assert len(items)==count+1
+        if i==526:items=['']*(n+1)
         for k,text in changes.items():
-            assert '<SE' not in items[k] and items[k].count('<')==text.count('<')
+            assert i==526 or ('<SE' not in items[k] and items[k].count('<')==text.count('<'))
             items[k]=text
         body='\0'.join(items).encode('utf8')
         head=bytearray(raw[:start])
+        if i==526:pack_into('<I',head,24,n)
         pack_into('<I',head,32,len(body))
         (dest/f'clerk{i}.gmd').write_bytes(head+body)
 def packed(frames):

@@ -13,13 +13,20 @@ static Scene scenes[]={
  {"app:/nativeNX/sound/bgm/map/v00/wav/v00a00.opus",NULL,NULL,0},
  {"app:/nativeNX/chS/table/npc/script/npc_502_td_chS.gmd","clerk502.gmd",NULL,0},
  {"app:/nativeNX/chS/table/npc/script/npc_503_td_chS.gmd","clerk503.gmd",NULL,0},
+ {"app:/nativeNX/arc/npc/v04.arc","landing.arc",NULL,0},
  {"app:/nativeNX/arc/player/com/f/620/body.arc","towel.arc",NULL,0},
  {"app:/nativeNX/arc/player/com/f/620/leg.arc","towel.arc",NULL,0},
  {"app:/nativeNX/arc/player/com/m/620/body.arc","towel.arc",NULL,0},
- {"app:/nativeNX/arc/player/com/m/620/leg.arc","towel.arc",NULL,0}
+ {"app:/nativeNX/arc/player/com/m/620/leg.arc","towel.arc",NULL,0},
+ {"app:/nativeNX/chS/table/npc/script/npc_526_td_chS.gmd","clerk526.gmd",NULL,0},
+ {"app:/nativeNX/loc/arc/npc/talk.arc","visitor.arc",NULL,0},
+ {"app:/nativeNX/chS/table/npc/script/npc_323_td_chS.gmd","clerk323.gmd",NULL,0}
 };
+static int archive_slot(U i){
+    return i<4||(i>=8&&i<13)||i==14;
+}
 static int valid(const GuArchive *a, int n){
-    if(!a || n<12 || a->magic!=0x435241 || a->version!=17 || a->count>409 || 12+80*a->count>n)return 0;
+    if(!a || n<12 || a->magic!=0x435241 || a->version!=17 || a->count>818 || 12+80*a->count>n)return 0;
     for(int i=0;i<a->count;i++){
         const Entry *e=a->entries+i;
         if(!memchr(e->path,0,64)||e->offset>(U)n||e->size>(U)n-e->offset)return 0;
@@ -33,11 +40,14 @@ static int merge(Scene *scene) {
     if(api->romfs_read(api,scene->path,(void**)&base,&a,64<<20) ||
        api->asset_read(api,scene->patch,(void**)&delta,&b) ||
        !valid(base,a)||!valid(delta,b))goto end;
-    size_t cap=(size_t)a+b+32768;
+    // The full v04 NPC archive has 418 entries. Its original directory
+    // occupies two pages, whereas the hall fits into a single page.
+    U directory=base->count>409?65536:32768;
+    size_t cap=(size_t)a+b+directory;
     unsigned char *dest=calloc(1,cap);
     if(!dest)goto end;
     memcpy(dest,base,12);
-    U pos=32768,changed=0;
+    U pos=directory,changed=0;
     for(int i=0;i<base->count;i++){
         Entry e=base->entries[i];
         const GuArchive *source=base;
@@ -52,20 +62,20 @@ static int merge(Scene *scene) {
         pos+=e.size;
     }
     GuArchive *out=(GuArchive*)dest;
-    for(int j=0;scene<scenes+8&&j<delta->count;j++){
+    for(int j=0;scene<scenes+9&&j<delta->count;j++){
         Entry e=delta->entries[j];int found=0;
         for(int i=0;i<base->count;i++){
             const Entry *p=base->entries+i;
             if(p->type==e.type&&!strcmp(p->path,e.path)){found=1;break;}
         }
         if(found)continue;
-        if(out->count>=409||e.size>cap-pos){free(dest);goto end;}
+        if(12+80*(out->count+1)>directory||e.size>cap-pos){free(dest);goto end;}
         memcpy(dest+pos,(const unsigned char*)delta+e.offset,e.size);
         e.offset=pos;
         out->entries[out->count++]=e;
         pos+=e.size;changed++;
     }
-    if(changed!=(scene>=scenes+8?1:delta->count)){free(dest);goto end;}
+    if(changed!=(scene>=scenes+9?1:delta->count)){free(dest);goto end;}
     scene->len=pos;scene->data=dest;ok=1;
 end:
     if(base)api->asset_free(base);
@@ -83,7 +93,7 @@ static void scene_open(Registers *c){
     U *r=c->r;
     if(r[2]==1&&r[0]&&r[1]){
         for(U i=0;i<NSCENE;i++){
-            if(i!=3&&!atomic_load(&branch))continue;
+            if(i!=3&&i!=8&&!atomic_load(&branch))continue;
             Scene *s=scenes+i;
             char candidate[64];
             int n=(int)strlen(s->path)+1;
@@ -127,7 +137,8 @@ static void scene_close(Registers *c){
 }
 static int install_stream(void){
     Service fn[]={scene_open,scene_read,scene_size,scene_close};
-    for(int i=4;i<8;i++){
+    for(int i=4;i<NSCENE;i++){
+        if(archive_slot(i))continue;
         Scene *s=scenes+i;
         void *data=NULL;int n=0;
         int failed=s->patch?api->asset_read(api,s->patch,&data,&n):
@@ -135,7 +146,7 @@ static int install_stream(void){
         if(failed||n<64){logmsg("missing stream %d",i);return 0;}
         s->data=data;s->len=n;
     }
-    for(int i=0;i<NSCENE;i++)if((i<4||i>=8)&&!merge(scenes+i)){logmsg("cannot prepare %s",scenes[i].patch);return 0;}
+    for(int i=0;i<NSCENE;i++)if(archive_slot(i)&&!merge(scenes+i)){logmsg("cannot prepare %s",scenes[i].patch);return 0;}
     for(int i=0;i<4;i++){
         char label[64];snprintf(label,sizeof label,"YukumoHall.fs.%d",i);
         previous[i]=get(slots[i]);
@@ -147,5 +158,5 @@ static int install_stream(void){
 }
 static void release_stream(void){
     for(int i=0;i<4;i++)if(entries[i]&&get(slots[i])==entries[i])put(slots[i],previous[i]);
-    for(U i=0;i<NSCENE;i++){if(i<4||i>=8)free(scenes[i].data);else if(scenes[i].data)api->asset_free(scenes[i].data);scenes[i].data=NULL;}
+    for(U i=0;i<NSCENE;i++){if(archive_slot(i))free(scenes[i].data);else if(scenes[i].data)api->asset_free(scenes[i].data);scenes[i].data=NULL;}
 }

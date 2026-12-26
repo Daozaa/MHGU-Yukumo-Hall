@@ -2,61 +2,6 @@
 #include <assert.h>
 #include <stdio.h>
 #include "hall.c"
-// A fully populated hunter may exist for many frames before the quest is
-// active. GU can still reinitialize the stats during this interval.
-enum { TEST_QUEST=0x1000, TEST_DATA=0x2000, TEST_PL=0x3000, TEST_PD=0x5000 };
-static U quest_phase,hunter_ready;
-static uint16_t health[3]={100,100,100};
-static float stamina[2]={600,600};
-static int read_word(const RmHostApi *a,U addr,U *value){
-    switch(addr){
-        case QUEST:*value=TEST_QUEST;break;
-        case TEST_QUEST+0xa4:*value=TEST_DATA;break;
-        case TEST_QUEST+224:case TEST_DATA+8:*value=10301;break;
-        case TEST_QUEST+80:*value=quest_phase;break;
-        case TEST_PL:*value=0x8000;break;
-        case TEST_PL+4:*value=1;break;
-        case TEST_PL+5068:*value=hunter_ready;break;
-        case TEST_PL+0x13c4:*value=TEST_PD;break;
-        case 0x8000+94*4:*value=0x4a2444;break;
-        default:*value=0;break;
-    }
-    return 0;
-}
-static int read_stat(const RmHostApi *a,U addr,void *dst,int len){
-    if(addr==TEST_PL+0x13d6&&len==6)memcpy(dst,health,6);
-    else if(addr==TEST_PL+0x13e0&&len==4)memcpy(dst,stamina,4);
-    else if(addr==TEST_PL+0x13e4&&len==4)memcpy(dst,stamina+1,4);
-    else assert(0);
-    return 0;
-}
-static int write_stat(const RmHostApi *a,U addr,const void *src,int len){
-    if(addr==TEST_PL+0x13d6&&len==6)memcpy(health,src,6);
-    else if(addr==TEST_PL+0x13e0&&len==8)memcpy(stamina,src,8);
-    else assert(0);
-    return 0;
-}
-static void discard_log(const RmHostApi *a,int level,const char *msg){}
-static void test_quest_start(void){
-    static const RmHostApi fake={.guest_read_u32=read_word,.guest_read_bytes=read_stat,
-                               .guest_write_bytes=write_stat,.log=discard_log};
-    api=&fake;pending=1;stable=0;quest_phase=1;hunter_ready=1;
-    for(int i=0;i<600;i++)boost(TEST_PL);
-    assert(pending&&health[1]==100&&stamina[1]==600);
-    quest_phase=2;hunter_ready=0;
-    for(int i=0;i<60;i++)boost(TEST_PL);
-    assert(pending&&health[1]==100&&stamina[1]==600);
-    hunter_ready=1;
-    for(int i=0;i<3;i++)boost(TEST_PL);
-    assert(!pending&&health[0]==140&&health[1]==140&&health[2]==140);
-    assert(stamina[0]==900&&stamina[1]==900);
-    health[0]=85;stamina[0]=300;boost(TEST_PL);
-    assert(health[0]==85&&stamina[0]==300);
-    pending=1;stable=0;health[1]=150;stamina[1]=960;
-    for(int i=0;i<3;i++)boost(TEST_PL);
-    assert(!pending&&health[0]==85&&health[1]==150&&stamina[0]==300&&stamina[1]==960);
-    puts("quest startup and one-shot checks passed");
-}
 static ULONGLONG ms=10000;
 static U clip;
 static U read_fake(U addr){return addr==1+0x4b4?clip:0;}
@@ -67,7 +12,6 @@ static void request_fake(U pl,U id,U code,float start,float lower){
     action=id;action_at=ms;clip=code;
 }
 static void leave_fake(U pl){seated=action=0;sit=0;clip=1;}
-static void notify_fake(U id,int duration){message=id;}
 static void change_fake(U p,U e){assert(!e);}
 static void ignore_move(U p,float x,float y,float z){}
 #define GetTickCount64() ms
@@ -75,7 +19,6 @@ static void ignore_move(U p,float x,float y,float z){}
 #define real clock_fake
 #define gesture request_fake
 #define stop_bath leave_fake
-#define announce notify_fake
 #define change_clothes change_fake
 #define move ignore_move
 #define logmsg(...) ((void)0)
@@ -85,29 +28,72 @@ static void ignore_move(U p,float x,float y,float z){}
 static void step(int elapsed,U key){
     ms+=elapsed;prompt=0;step_bath(1,key,2665,-152,117);
 }
-int main(void){
-    step(0,0);assert(prompt==POOL&&!pending&&!seated);
-    step(1,XKEY);assert(!seated&&!action);
-    step(1,YKEY);assert(clip==SIT_DOWN);
-    step(2050,0);step(300,0);assert(clip==SOAK&&prompt==SOAKING);
-    step(10,YKEY);step(2200,0);assert(!pending&&!seated);
-    step(100,YKEY);
-    for(int i=0;i<1200;i++){
-        step(16,0);assert(seated&&action==IDLE&&!pending);
+static void seated_idle(void){
+    step(600,A);assert(clip==SIT_DOWN&&seated);
+    step(2050,0);step(300,0);assert(clip==SOAK&&prompt==NONE);
+}
+static void cancel(void){
+    step(1,B);assert(action==RISE&&clip==STAND_UP);
+    step(2050,0);assert(!seated&&clip==1&&!action);
+}
+static void test_landing(void){
+    Camera c={57,{-746,-1257,1780,1},{0,1,0,0},{-746,-1262,1280,1}};
+    const float x=-746,y=-1457,z=1280;
+    // The player may already be past the old handoff on a sprint.
+    ticks=1;
+    c.target.z+=633;c.eye.z+=633;
+    assert(landing_follow(&c,x,y,z)==0&&stable_views==0);
+    c.target.z-=633;
+    assert(landing_follow(&c,x,y,z)==0);
+    c.eye.z-=633;
+    for(int i=0;i<9;i++){
+        ticks++;
+        for(int j=0;j<3;j++)assert(landing_follow(&c,x,y,z)<1);
     }
-    step(1,YKEY);step(2200,0);assert(clip==STRETCH&&!pending);
-    step(2200,0);assert(pending&&!seated);
-    pending=0;step(100,YKEY);step(2050,0);step(250,XKEY);assert(action==IDLE&&clip==SOAK);
-    step(2600,0);assert(seated&&!pending&&action==IDLE&&clip==SOAK);
-    step(300,UP);assert(action==RECLINE);
-    step(600,B);assert(seated&&!action);
-    step(200,DOWN);assert(action==BOW);
-    step(700,B);assert(clip==SOAK);
-    step(300,A);assert(action==REST);
-    step(600,B);step(300,YKEY);step(2050,0);step(2100,0);
-    assert(!seated&&pending);
-    pending=0;step_bath(1,A,1930,-78,550);assert(!pending&&!seated);
-    puts("native bath state checks passed");
-    test_quest_start();
+    assert(stable_views==9);
+    c.target.y-=500;ticks++;
+    assert(landing_follow(&c,x,y,z)==0&&stable_views==0);
+    c.target.y+=500;
+    for(int i=0;i<16;i++){
+        ticks++;
+        float w=landing_follow(&c,x,y,z);
+        assert(w>=0&&w<=1);
+        if(i<5)assert(w==0);
+    }
+    assert(stable_views==16&&landing_follow(&c,x,y,z)==1);
+    return_to_gate=1;
+    assert(landing_follow(&c,x,y,z)==0);
+    return_to_gate=0;
+}
+int main(void){
+    test_landing();
+    assert(by_curtain(994,595));
+    assert(!by_curtain(1105,407)&&!by_curtain(871,392));
+    assert(!by_curtain(1120,600)&&!by_curtain(965,719));
+    step(0,0);assert(prompt==POOL&&!seated);
+    in_pool=1;assert(captured_keys(0)==A);
+    step(1,XKEY);step(1,YKEY);step(1,B);assert(!seated);
+    step(1,A);assert(seated);
+    cancel(); // During entry
+    seated_idle();
+    for(int i=0;i<1200;i++){
+        step(16,0);assert(seated&&action==IDLE&&prompt==NONE&&clip==SOAK);
+    }
+    step(10,A);step(10,YKEY);assert(action==IDLE);
+    cancel(); // A long soak ends with the same stand-up animation
+    const U keys[]={UP,DOWN,LEFT,RIGHT},types[]={RECLINE,BOW,REST,REST};
+    for(int i=0;i<4;i++){
+        seated_idle();
+        assert((captured_keys(0)&keys[i])&& (captured_keys(0)&B));
+        step(1,keys[i]);assert(action==types[i]&&prompt==NONE);
+        step(300,0);cancel();
+        seated_idle();
+        step(1,keys[i]);step(2100,0);assert(action==IDLE&&clip==SOAK);
+        cancel();
+    }
+    step_bath(1,A,1930,-78,550);assert(!seated);
+    prompt=0;step_bath(1,0,1479,-78,593);assert(prompt==HOST);
+    prompt=0;step_bath(1,0,1548,-78,397);assert(prompt==NONE);
+    puts("Camera, curtain, A, B, D-pad, long soak, idle and cancellation checks passed");
     return 0;
 }
