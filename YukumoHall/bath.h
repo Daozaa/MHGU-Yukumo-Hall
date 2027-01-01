@@ -4,18 +4,18 @@ static void change_clothes(U pl,U enter){
     clear_bath();
     change_side=enter;
     for(int i=0;i<3;i++)change_position[i]=real(pl+64+4*i);
-    changing=1;change_start=GetTickCount64();
+    changing=1;change_start=clock_ms();
     logmsg("changing room %s",enter?"in":"out");
 }
-static void advance_change(U pl,ULONGLONG now){
-    ULONGLONG age=now-change_start;
+static void advance_change(U pl,uint64_t now){
+    uint64_t age=now-change_start;
     invisible=age>=376&&age<935;
     if(changing==1&&age>=480){
         changing=2;
         in_pool=hide_weapon=change_side;
         custom_outfit=wardrobe_active();
         if(!custom_outfit)put(pl+0x2480,get(pl+0x2480)|62);
-        logmsg("changed at %llu",age);
+        logmsg("changed at %llu",(unsigned long long)age);
     }
     if(changing==1)move(pl,change_position[0],change_position[1],change_position[2]);
     else if(change_side)move(pl,1479,-78.5f,593);
@@ -72,17 +72,17 @@ static void gesture(U pl,U type,U code,float from,float lower){
         logmsg("native motion unavailable %x",code);
         stop_bath(pl);return;
     }
-    action=type;action_at=GetTickCount64();
+    action=type;action_at=clock_ms();
     logmsg("native motion %x start %.0f",code,from);
 }
 #endif
 static void bath_frame(U pl,U key,float x,float y,float z){
-    ULONGLONG now=GetTickCount64();
+    uint64_t now=clock_ms();
     if(now-change_at<360)return;
     if(seated){
         move(pl,anchor[0],anchor[1],anchor[2]);
         float frame=real(pl+0x4fc),end=real(pl+0x504);
-        ULONGLONG age=now-action_at,elapsed=now-sat_at;
+        uint64_t age=now-action_at,elapsed=now-sat_at;
         int finished=age>180&&frame>=end-2;
         if(action==RISE){
             sit=rise_from*(1-ease(frame/fmaxf(1,end-1)));

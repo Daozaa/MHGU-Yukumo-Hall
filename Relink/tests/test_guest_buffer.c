@@ -37,7 +37,8 @@ static int read_bytes(const RmHostApi *api, uint32_t addr, void *p, int n) {
     return 0;
 }
 enum { MANAGER = 0x08030000u, RESOURCE = 0x08100000u };
-static uint8_t manager[0x33cf0], resource[96];
+static uint8_t manager[0x69000], resource[96];
+static uint32_t table_instructions[2];
 static int read_res(const RmHostApi *api, uint32_t addr, void *p, int n) {
     (void)api;
     assert(n > 0 && n <= 4096);
@@ -45,6 +46,8 @@ static int read_res(const RmHostApi *api, uint32_t addr, void *p, int n) {
         memcpy(p, resource + addr - RESOURCE, (size_t)n);
     else if (addr >= MANAGER && addr + n <= MANAGER + sizeof manager)
         memcpy(p, manager + addr - MANAGER, (size_t)n);
+    else if (addr == 0xdc6f48u && n == sizeof table_instructions)
+        memcpy(p, table_instructions, sizeof table_instructions);
     else return -1;
     return 0;
 }
@@ -56,10 +59,23 @@ static void test_resource(void) {
     api.guest_read_bytes = read_res;
     api.guest_read_u32 = read_word;
     uint32_t addr = RESOURCE, magic = 0x5253, tag = 0x58a15856;
-    memcpy(manager + sizeof manager - 4, &addr, 4);
+    const uint32_t path_crc = 0x3d836c96;
+    const size_t stock_slot = 0x4034 + 4 * 15359;
+    const size_t expanded_slot = 0x64ce4; // path "stage", probe 47, third bank
+    memcpy(manager + stock_slot, &addr, 4);
+    memcpy(manager + expanded_slot, &addr, 4);
     memcpy(resource + 4, &magic, 4);
     memcpy(resource + 8, "stage", 6);
+    memcpy(resource + 0x58, &path_crc, 4);
     memcpy(resource + 0x5c, &tag, 4);
+    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag));
+    table_instructions[0] = 0xe3040034u;
+    table_instructions[1] = 0xe3a01a0fu;
+    assert(rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag) == addr);
+    memset(manager + stock_slot, 0, 4);
+    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag));
+    table_instructions[0] = 0xe3a00a2du;
+    table_instructions[1] = 0xe3a0190fu;
     assert(rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag) == addr);
     assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag+1));
     assert(!rm_mhgu_resource_borrow(&api, MANAGER, "other", tag));

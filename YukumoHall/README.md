@@ -1,11 +1,15 @@
-# 结云村集会浴场 0.9.1
+# 结云村集会浴场 0.9.7
 
-适用于 Windows x64、MHGU 1.4.0 与支持 Native ABI 17 的 MHGUXX-Relink。离线使用。无需 Forge、Yakumo、P3 镜像或命令行。
+适用于 MHGU 1.4.0 与支持 Native ABI 17 的 MHGUXX-Relink。通用 ZIP 同时适用于 Windows x64 和 Android ARM64。离线使用。无需 Forge、Yakumo、P3 镜像或命令行。
+
+0.9.7 适配新版 Relink 的扩容资源表，恢复结云村红帘入口和集会所资源查找。0.9.6 的自宅镜头和蒸汽片修复已包含在内。
 
 ## 安装与更新
 
-- 图形安装版。退出游戏，双击 Setup.exe，选择实际游玩的 mhguxx-relink.exe 并确认。适用于 runtime_mods 和程序放在同一目录的安装。旧版文件和现有启用清单会备份到 mod-backups。
-- 手动版。退出游戏，将 ZIP 内的 runtime_mods 合并到自己的 Relink 用户目录。已经启用过此 Mod 的玩家可以直接启动。首次安装可在 F1 的运行时模组中启用「结云村集会浴场」后重启。若旧版宿主没有列出它，可使用图形安装版，或在 runtime_mods/enabled.txt 单独一行写入 yukumo-hall，保留原有内容。
+- Windows 图形安装版。退出游戏，双击 Setup.exe，选择实际游玩的 mhguxx-relink.exe 并确认。适用于 runtime_mods 和程序放在同一目录的安装。旧版文件和现有启用清单会备份到 mod-backups。
+- 通用 ZIP。退出游戏，把 ZIP 里的 runtime_mods 合并到 Relink 的文件目录。确认 runtime_mods/yukumo-hall 里有 mod.ini、yukumo_hall.dll 和 libyukumo_hall.so。两端共用资源。Relink 按平台选取入口，保持 mod.ini 原样即可。
+- Android ARM64 使用支持按平台选择 Native 入口的 Relink，例如 0.26.0-preview。正式包名对应 Android/data/io.github.morerokk.mhguxxrelink/files，0.26.0-preview 的包名带 .preview。若设置过「应用文件目录」，把 runtime_mods 合并到所选目录。
+- Relink 0.26.0-preview 默认自动加载目录里的 Mod。旧版如需启用，可通过运行时模组菜单启用「结云村集会浴场」后重启，或在 runtime_mods/enabled.txt 追加单独一行 yukumo-hall。替换版本时保留其他模组条目。
 - 卸载前先回村再退出游戏。在运行时模组中停用后，移除 runtime_mods/yukumo-hall。程序运行中请勿热卸载。需要回退时可从 mod-backups 恢复此 Mod 的文件夹。
 
 ## 去集会所
@@ -22,6 +26,8 @@
 
 ## 当前范围
 
+Android 包已交叉编译并校验，尚未在安卓实机上验证。
+
 地图、背景音乐、部分角色贴图和六段猎人动作来自本地 P3 HD。两位柜台人员使用 MHGU 结云村接待员的模型。任务柜台沿用站姿，公会商店的坐姿待机和交谈使用 P3 HD 的动作。任务、商店、剧情和存档进度仍由 MHGU 处理。浴场前台的猫沿用 MHGU 温泉看守人的原生对话系统，未增加独立饮料商店。简中环境支持新增的左上角交互文字，其他语言未验证。
 
-远景、云层和水面沿用原场景结构，重新处理了云层透明度、远山配色、流水、波纹和蒸汽。猎人、随从和 NPC 使用 GU 的实时阴影，投影随动作变化。东侧拱门沿用 P3 原场景的入光网格。出入浴场、镜头、灯光和水面经过重新调整，与 P3 存在差异。请在离开浴场后再联机。
+远景、云层和水面沿用原场景结构，重新处理了云层透明度、远山配色、流水、波纹和蒸汽。猎人、随从和 NPC 使用 GU 的实时阴影，投影随动作变化。东侧拱门沿用 P3 原场景的入光网格。浴场远景参考拱门外的日光亮度。石兽嘴的水纹向池中流动，瀑布落点有水纹，灯笼旁的吊链会摆动。出入浴场、镜头、灯光和水面经过重新调整，与 P3 存在差异。请在离开浴场后再联机。

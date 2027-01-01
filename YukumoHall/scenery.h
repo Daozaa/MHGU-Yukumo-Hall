@@ -7,7 +7,7 @@ typedef struct {U first,count,mesh,lamp; float x,y,z;} Track;
 #include "generated_motion.h"
 static Vertex source[HALL_VERTICES];
 static U vb_address,stage_model;
-static ULONGLONG vb_start,last_update;
+static uint64_t vb_start,last_update;
 static float fract(float x){return x-floorf(x);}
 // Capillary waves follow the two spillways. A moving hunter leaves a
 // decaying wake in world coordinates even after the camera comes to rest.
@@ -30,9 +30,9 @@ static void disturb(float t,float x,float y,float z){
 }
 static void wave(Vertex *p,U layer,float t){
     float x=p->x,z=p->z;
-    float a=.024f*x+.033f*z-2.13f*t,b=.038f*x-.019f*z+1.54f*t;
-    float h=.77f*sinf(a)+.61f*cosf(b);
-    float sx=.0185f*cosf(a)-.023f*sinf(b),sz=.0254f*cosf(a)+.0116f*sinf(b);
+    float a=.017f*x+.043f*z-2.24f*t,b=.032f*x-.018f*z+1.63f*t;
+    float h=.77f*sinf(a)+.53f*cosf(b);
+    float sx=.0131f*cosf(a)-.0170f*sinf(b),sz=.0331f*cosf(a)+.0095f*sinf(b);
     float crest=0;
     for(U k=0;k<4;k++){
         const Wake *w=rings+k;
@@ -51,14 +51,36 @@ static void wave(Vertex *p,U layer,float t){
     p->y+=h;
     float k=511.f/sqrtf(1+sx*sx+sz*sz);
     p->normal=0xc0000000u|(U)(511.5f-k*sx)|((U)(511.5f+k)<<10)|((U)(511.5f-k*sz)<<20);
-    float u=(layer==163?.021f:-.047f)*t,v=(layer==163?-.038f:.017f)*t;
+    float u=(layer==163?.009f:-.016f)*t,v=(layer==163?-.035f:.014f)*t;
     p->u+=fract(u)+.008f*cosf(a)+sx*.08f;
     p->v+=fract(v)+.009f*sinf(b)+sz*.08f;
     float shine=1+.058f*h+crest*.44f;
     for(U i=0;i<3;i++)p->c[i]=(uint8_t)fminf(255,p->c[i]*shine);
     p->c[3]=(uint8_t)fminf(220,p->c[3]*(1+.37f*crest));
 }
-static void animate_stage(ULONGLONG now){
+static float swing_x(float t){
+    return .047f*sinf(t*1.81f)+.015f*sinf(t*2.69f+.7f);
+}
+
+static void hang(Vertex *p,const Track *g,float t){
+    const float a=swing_x(t),b=.031f*sinf(t*1.48f+.6f);
+    const float x=p->x-g->x,y=p->y-g->y,z=p->z-g->z;
+    float ya=y*cosf(a)+x*sinf(a);
+    p->x=g->x+x*cosf(a)-y*sinf(a);
+    p->y=g->y+ya*cosf(b)-z*sinf(b);
+    p->z=g->z+z*cosf(b)+ya*sinf(b);
+}
+
+static void splash_ring(Vertex *p,const Track *g,float t){
+    float age=fract(t*.53f+.381966f*((g->first/100)%13));
+    float spread=.48f+2.03f*age;
+    p->x=g->x+(p->x-g->x)*spread;
+    p->z=g->z+(p->z-g->z)*spread+23*age;
+    p->y=g->y+1.0f*sinf(.041f*p->z-t*2)+.4f*cosf(.018f*p->x+t*1.5f);
+    p->c[3]=(uint8_t)(p->c[3]*ease(age*8)*ease((1-age)*2.0f));
+}
+
+static void animate_stage(uint64_t now){
     if(now-last_update<31)return;
     last_update=now;
     const char *path="stage\\v00\\v00a00\\v00a00";
@@ -99,6 +121,8 @@ static void animate_stage(ULONGLONG now){
                 float a=.074f*sinf(t*1.93f),x=p.x-326,y=p.y-44;
                 p.x=326+x*cosf(a)-y*sinf(a);
                 p.y=44+y*cosf(a)+x*sinf(a);
+            }else if(m==41){
+                hang(&p,g,t);
             }else if(m==2)p.u+=fract(t*.004f);
             else if(m==5||m==6||m==7){
                 float a=t*(m==7?.084f:.044f),x=p.x-1380,z=p.z-73;
@@ -109,17 +133,24 @@ static void animate_stage(ULONGLONG now){
             }else if(m>=136&&m<=162){
                 if(m==136||m==137||m==141||m==142||m==145||m==146||
                    m==149||m==150||m==154||m==155||m==159||m==160){
-                    // Each 4x4 flipbook occupies 240 pixels of the 1024 atlas.
+                    // The atlas has 60 pixels per frame, with a guard band.
                     p.u+=(sprite&3)*(60.f/1024);p.v+=(sprite>>2)*(60.f/1024);
+                    float height=p.y-g->y;
+                    p.x+=height*.084f*sinf(t*5.7f+torch*.92f);
+                    p.y=g->y+height*(.98f+.13f*sinf(t*7.2f+torch*.71f));
+                    p.c[3]=(uint8_t)fminf(255,p.c[3]*(.89f+.12f*flicker));
                 }else{
                     p.c[3]=(uint8_t)fminf(255,p.c[3]*flicker);
                     p.c[1]=(uint8_t)(p.c[1]*(.85f+.15f*flicker));
                 }
-            }else if(m==165||m==171){
+            }else if(m==165){
                 p.v-=fract(.46f*t);
+            }else if(m==171){
+                p.v-=fract(1.07f*t);
             }else if(m>=166&&m<=175){
-                if(m==170)p.v-=fract(.39f*t);
-                else p.u+=fract(t*(1.22f+.11f*(m%4)));
+                // Waterfall U goes uphill. The mouth's reprojected U
+                // instead increases downstream, so it scrolls in reverse.
+                p.u+=m==170?-fract(1.18f*t):fract(t*(1.22f+.11f*(m%4)));
             }else if(m==163||m==164){
                 wave(&p,m,t);
             }else if(m>=117&&m<=119){
@@ -134,8 +165,24 @@ static void animate_stage(ULONGLONG now){
                 float crossing=ease((223-fabsf(px-1965))/112)*ease((pz-244)/123);
                 p.c[3]=(uint8_t)(p.c[3]*(1-.78f*crossing));
             }else if(m==190){
-                p.x+=24*sinf(.62f*t+k);
-                p.y+=12*sinf(t*.9f+k*1.6f);
+                p.x+=21*sinf(.57f*t+k);
+                p.y+=9*sinf(t*.73f+k*1.6f);
+                p.c[3]=(uint8_t)(p.c[3]*(.89f+.11f*sinf(t*.68f+k)));
+            }else if(m==191){
+                splash_ring(&p,g,t);
+            }else if(m==192){
+                float drift=fract(t*.85f+g->x*.045f);
+                p.x+=6*drift;
+                p.z+=96*drift;
+                p.y+=.8f*sinf(.039f*p.z-t*2);
+                p.c[3]=(uint8_t)(p.c[3]*ease(drift*6)*ease((1-drift)*3));
+            }else if(m==193){
+                float age=fract(t*.91f+g->x*.029f);
+                float drift=age*(.62f+.38f*age);
+                p.x+=25*drift;
+                p.z+=137*drift;
+                p.y=-98.5f+.49f*fmaxf(0,58-p.z);
+                p.c[3]=(uint8_t)(p.c[3]*ease(age*7)*ease((1-age)*5));
             }
             out[j%160]=p;
             if(j%160==159||j+1==g->count){

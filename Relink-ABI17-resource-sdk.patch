@@ -99,10 +99,9 @@ index 00000000..9174c16d
 +#endif
 diff --git a/sdk/runtime-mod/lib/mhgu_resource.h b/sdk/runtime-mod/lib/mhgu_resource.h
 new file mode 100644
-index 00000000..6ea06e71
 --- /dev/null
 +++ b/sdk/runtime-mod/lib/mhgu_resource.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,78 @@
 +// Non-owning lookup for an already resident MHGU 1.4.0 cResource.
 +// See runtime/nvn/frame_report.c for the manager layout. Do not call
 +// getResource for frame-by-frame inspection: it can retain the resource.
@@ -124,12 +123,51 @@ index 00000000..6ea06e71
 +           memchr(name, 0, sizeof name) && !strcmp(name, path);
 +}
 +
++// Relink's enlarged GU resource table is described by restable.inc. Check
++// the live table offset and byte count so older hosts can keep using stock GU.
++static inline int rm_mhgu_resource_table_layout(const RmHostApi *api) {
++    uint32_t words[2];
++    if (!api || !api->guest_read_bytes ||
++        api->guest_read_bytes(api, 0xdc6f48u, words, sizeof words)) return 0;
++    if (words[0] == 0xe3a00a2du && words[1] == 0xe3a0190fu) return 2;
++    if (words[0] == 0xe3040034u && words[1] == 0xe3a01a0fu) return 1;
++    return 0;
++}
++
 +static inline uint32_t rm_mhgu_resource_borrow(const RmHostApi *api, uint32_t manager,
-+                                                const char *path, uint32_t type) {
++                                               const char *path, uint32_t type) {
++    if (!path || !manager) return 0;
++    int layout = rm_mhgu_resource_table_layout(api);
++    if (layout == 2) {
++        // The new buckets are spread across three banks. This is the GU
++        // resource-path CRC and probe order used by the host's scene SDK.
++        if (!rm_guest_span_valid(manager, 0x69000u)) return 0;
++        uint32_t hash = UINT32_MAX;
++        for (const unsigned char *ch = (const unsigned char *)path; *ch; ++ch) {
++            hash ^= *ch;
++            for (int bit = 0; bit < 8; ++bit)
++                hash = (hash >> 1) ^ ((0u - (hash & 1u)) & 0xedb88320u);
++        }
++        for (uint32_t j = 0; j < 3 * 33; ++j) {
++            uint32_t bucket = ((hash & 4095u) + 4096u * (j % 3) + j / 3) % 12288u;
++            uint32_t slots[5];
++            if (api->guest_read_bytes(api, manager + 0x2d000u + 20u * bucket,
++                                      slots, sizeof slots)) return 0;
++            for (uint32_t i = 0; i < 5; ++i) {
++                uint32_t r = slots[i], key;
++                if (r >= 0x08000000u && !(r & 3) && rm_guest_span_valid(r, 0x60) &&
++                    api->guest_read_u32 && !api->guest_read_u32(api, r + 0x58, &key) &&
++                    key == hash && rm_mhgu_resource_matches(api, r, path, type)) return r;
++            }
++        }
++        return 0;
++    }
++    if (layout != 1) return 0;
++
 +    uint32_t page[1024];
-+    const uint32_t end = 0x33cf0;
-+    if (!api || !path || !manager || !rm_guest_span_valid(manager, end)) return 0;
-+    for (uint32_t off = 0x40; off < end; off += sizeof page) {
++    const uint32_t end = 0x4034u + 15360u * sizeof(uint32_t);
++    if (!rm_guest_span_valid(manager, end)) return 0;
++    for (uint32_t off = 0x4034u; off < end; off += sizeof page) {
 +        uint32_t n = end - off;
 +        if (n > sizeof page) n = sizeof page;
 +        if (rm_guest_buffer_read(api, manager + off, page, n)) return 0;
@@ -144,10 +182,9 @@ index 00000000..6ea06e71
 +#endif
 diff --git a/tests/test_guest_buffer.c b/tests/test_guest_buffer.c
 new file mode 100644
-index 00000000..948cb94c
 --- /dev/null
 +++ b/tests/test_guest_buffer.c
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,122 @@
 +// Build with -Iruntime -Isdk/runtime-mod/lib. No game assets required.
 +#include "mhgu_resource.h"
 +#include <assert.h>
@@ -187,7 +224,8 @@ index 00000000..948cb94c
 +    return 0;
 +}
 +enum { MANAGER = 0x08030000u, RESOURCE = 0x08100000u };
-+static uint8_t manager[0x33cf0], resource[96];
++static uint8_t manager[0x69000], resource[96];
++static uint32_t table_instructions[2];
 +static int read_res(const RmHostApi *api, uint32_t addr, void *p, int n) {
 +    (void)api;
 +    assert(n > 0 && n <= 4096);
@@ -195,6 +233,8 @@ index 00000000..948cb94c
 +        memcpy(p, resource + addr - RESOURCE, (size_t)n);
 +    else if (addr >= MANAGER && addr + n <= MANAGER + sizeof manager)
 +        memcpy(p, manager + addr - MANAGER, (size_t)n);
++    else if (addr == 0xdc6f48u && n == sizeof table_instructions)
++        memcpy(p, table_instructions, sizeof table_instructions);
 +    else return -1;
 +    return 0;
 +}
@@ -206,10 +246,23 @@ index 00000000..948cb94c
 +    api.guest_read_bytes = read_res;
 +    api.guest_read_u32 = read_word;
 +    uint32_t addr = RESOURCE, magic = 0x5253, tag = 0x58a15856;
-+    memcpy(manager + sizeof manager - 4, &addr, 4);
++    const uint32_t path_crc = 0x3d836c96;
++    const size_t stock_slot = 0x4034 + 4 * 15359;
++    const size_t expanded_slot = 0x64ce4; // path "stage", probe 47, third bank
++    memcpy(manager + stock_slot, &addr, 4);
++    memcpy(manager + expanded_slot, &addr, 4);
 +    memcpy(resource + 4, &magic, 4);
 +    memcpy(resource + 8, "stage", 6);
++    memcpy(resource + 0x58, &path_crc, 4);
 +    memcpy(resource + 0x5c, &tag, 4);
++    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag));
++    table_instructions[0] = 0xe3040034u;
++    table_instructions[1] = 0xe3a01a0fu;
++    assert(rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag) == addr);
++    memset(manager + stock_slot, 0, 4);
++    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag));
++    table_instructions[0] = 0xe3a00a2du;
++    table_instructions[1] = 0xe3a0190fu;
 +    assert(rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag) == addr);
 +    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "stage", tag+1));
 +    assert(!rm_mhgu_resource_borrow(&api, MANAGER, "other", tag));

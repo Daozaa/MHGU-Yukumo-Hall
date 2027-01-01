@@ -94,7 +94,7 @@ static int install(void){
 }
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE prev,PWSTR args,int show){
     wchar_t path[1024]={0};
-    const wchar_t *title=L"结云村集会浴场 0.9.1";
+    const wchar_t *title=L"结云村集会浴场 0.9.7";
 #ifdef TEST_INSTALL
     return install();
 #else

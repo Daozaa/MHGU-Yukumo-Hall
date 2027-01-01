@@ -1,6 +1,8 @@
 # 结云村集会浴场 · Yukumo Hall
 
-MHGUXX-Relink 的结云村集会浴场 Mod。适用于 Windows x64、MHGU 1.4.0 和支持 Native ABI 17 的 Relink。从结云村自宅旁的石阶走到红帘前，在原生入口选择「离线集会所」。世界地图上的普通集会所仍然通往贝鲁纳集会所。
+MHGUXX-Relink 的结云村集会浴场 Mod。适用于 MHGU 1.4.0 和支持 Native ABI 17 的 Relink，可构建 Windows x64 与 Android ARM64 通用包。从结云村自宅旁的石阶走到红帘前，在原生入口选择「离线集会所」。世界地图上的普通集会所仍然通往贝鲁纳集会所。
+
+0.9.7 修复新版 Relink 扩容资源表后结云村红帘入口消失的问题。已在 Windows 的 `1.1-preview.scene-fx.6` 和 `0.27.0-preview` 验证入口。Android ARM64 已交叉编译，实机待验证。
 
 ## 构建与安装
 

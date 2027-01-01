@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "hall.c"
-static ULONGLONG ms=10000;
+static uint64_t ms=10000;
 static U clip;
 static U read_fake(U addr){return addr==1+0x4b4?clip:0;}
 static float clock_fake(U addr){
@@ -14,7 +14,7 @@ static void request_fake(U pl,U id,U code,float start,float lower){
 static void leave_fake(U pl){seated=action=0;sit=0;clip=1;}
 static void change_fake(U p,U e){assert(!e);}
 static void ignore_move(U p,float x,float y,float z){}
-#define GetTickCount64() ms
+#define clock_ms() ms
 #define get read_fake
 #define real clock_fake
 #define gesture request_fake

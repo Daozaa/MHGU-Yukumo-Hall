@@ -1,6 +1,6 @@
 # 开发与复验
 
-面向 GU 1.4.0，Windows x64。实测宿主为用户的 MHGUXX-Relink master-4f3d6fa1，Native ABI 17。独立 Native Mod，增加了头文件形式的 Relink SDK 工具，宿主程序保持原版。运行时不需要 Forge。
+面向 GU 1.4.0，Windows x64 和 Android ARM64。实测宿主为用户的 MHGUXX-Relink master-4f3d6fa1，Native ABI 17。独立 Native Mod，增加了头文件形式的 Relink SDK 工具，宿主程序保持原版。运行时不需要 Forge。
 
 ## 构建
 
@@ -8,26 +8,33 @@
 
 源码包中的 Relink SDK 增量包含 sdk/runtime-mod/lib/guest_buffer.h 和 mhgu_resource.h。使用未合入该文件的宿主源码时，将增量复制到 Relink 源码的相同位置即可。游戏程序无需重编译。开发者在源码目录按实际路径运行以下命令。
 
+0.9.7 的资源查询会在运行时识别 GU 原有的资源表和新版 Relink 扩容后的表。扩容版按完整路径计算资源哈希并搜索对应桶，再复核名称、类型和标记。共用这个查询的入口、柜台、温泉和自宅逻辑可直接加载新版资源。Windows 使用 `1.1-preview.scene-fx.6` 验证。
+
 ```powershell
 python -X utf8 package.py --scene D:/path/5177 --geometry D:/path/5178 --motion D:/path/4283 --romfs D:/path/romfs --mt D:/path/MT_Framework_Tools --relink D:/path/Relink --zig D:/path/zig.exe --out ./dist
-D:/path/zig.exe cc -target x86_64-windows-gnu -O2 -I D:/path/Relink/runtime -I D:/path/Relink/sdk/runtime-mod/lib -I ./dist/YukumoHall-0.7.0 test_bath.c -o test.exe
+D:/path/zig.exe cc -target x86_64-windows-gnu -O2 -I D:/path/Relink/runtime -I D:/path/Relink/sdk/runtime-mod/lib -I ./dist/YukumoHall-0.9.7 test_bath.c -o test.exe
 ./test.exe
 ```
 
-package.py 生成自包含 GUI 安装器和手动合并用的 ZIP，均不含批处理脚本。install.c 将十一个文件从 RCDATA 写到同一卷的临时目录，备份旧目录与启用清单，保留现有 ID、注释与顺序。TEST_INSTALL 仅用于空白测试目录下的安装逻辑测试。portable.c 是单独的便携启动器示例，需要按实际路径编译 DATA_DIRECTORY，保留与程序同目录的 save。它不属于通用发行包。
+package.py 生成自包含 GUI 安装器和手动合并用的 ZIP，均不含批处理脚本。install.c 将安装所需文件从 RCDATA 写到同一卷的临时目录，备份旧目录与启用清单，保留现有 ID、注释与顺序。TEST_INSTALL 仅用于空白测试目录下的安装逻辑测试。portable.c 是单独的便携启动器示例，需要按实际路径编译 DATA_DIRECTORY，保留与程序同目录的 save。它不属于通用发行包。
+
+Android ARM64 使用 NDK r28c 的 Clang，目标 aarch64-linux-android29，ELF LOAD 段按 16 KiB 页对齐。沿用上面的输入，追加 --target android --ndk D:/path/android-ndk-r28c 生成单独的 Android ZIP。选择 --target both 会同时构建两个单平台包和 Win64_Android_ARM64 通用 ZIP。通用包的 DLL、SO 和 mod.ini 在同一目录，资源只打包一次。通用入口 native 指向 DLL，兼容旧 Windows 加载器。支持平台键的 Android 加载器读取 native_android_aarch64。
+
+platform.h 在 Windows 使用系统模块和单调时钟，在 Android 从 Relink 的 libmain.so 解析文件服务和网络状态入口。两端共用同一套资源与游戏逻辑。
 
 ## 运行机制
 
 - p3.py、build.py 和 gu.py 将导入场景转换为 GU 的 MOD、MRL、TEX。layout.py 使用统一坐标变换。地面由 5177 子文件 13 转换，剔除 39 个水面和 3 个朝下的岩石面。墙体由子文件 14 的有效边与转角重建，两处分叉手动收口，构建法线、AABB 与 grco，人物和猫使用同一地面。水面边缘沿用 P3 顶点透明度。
 - build.py 复用 P3 的 P008_DEI 网格恢复东侧拱门的入光。保留门窗与地毯的几何关系，在 GU 地图材质中按原顶点透明度混合。
 - lighting.py 按 SDL 轨道名、属性、类型和子类型迁移 GU 结云村的灯光及滤镜，并调整雾、泛光和颜色校正。spring.py 使用结云村水面着色器、法线、环境贴图与蒸汽网格和材质，调整透明混合及放置位置。处理位于地图资源层。对话、隐藏 HUD 与移动镜头不会移除这些资源。
-- stream.h 在进入前准备七个 ARC 差异包和音频、简中台词，分支开启后只在指定路径合并。NPC 323、324 使用结云村的模型、动作与声音。502 和 503 保留 GU 服务和骨架层级，使用结云村 302 的模型。502 使用 GU 原始身体和脸部贴图，独立设置制服颜色，并把 ykm_0 站姿动作按柜台状态映射到 mtp_0。503 使用粉色制服，站位以 P3 场景中黄垫网格为基准。p3_motion.seated_vendor 使用 P3 4086 第 0 组的 50、51、54 号动作。mtp_0 的 21 号槽循环坐姿待机，22 号槽先播放一次招呼与收势，再回到同一段坐姿待机。原始片段之间平滑插值，GU 事件表和动作切换保留。4087、4089 的调色板和衣服、脸部纹理按 GU 材质槽重排。进入时临时调整 base_v00 里的两处单字节索引与 npcLocateData 中的两处映射，离开恢复。游戏自身完成红色交互标识、对话选择和本地化脚本读取。原版柜台与商店的服务保持不变。
+- stream.h 在进入前准备七个 ARC 差异包和音频、简中台词，分支开启后只在指定路径合并。NPC 323、324 使用结云村的模型、动作与声音。502 和 503 保留 GU 服务和骨架层级，使用结云村 302 的模型。502 使用 GU 原始身体和脸部贴图，独立设置制服颜色，并把 ykm_0 站姿动作按柜台状态映射到 mtp_0。503 使用粉色制服，站位以 P3 场景中黄垫网格为基准。p3_motion.seated_vendor 使用 P3 4086 第 0 组的 50、51、54 号动作。mtp_0 的 21 号槽循环坐姿待机，22 号槽先播放一次招呼与收势，再回到同一段坐姿待机。原始片段之间平滑插值，GU 事件表和动作切换保留。4087、4089 的调色板和衣服、脸部纹理按 GU 材质槽重排。进入时临时调整 base_v00 里的两处索引与 npcLocateData 中的两处映射，并从集会出场表中跳过柜台后的 521 号猫。离开时恢复出场表。游戏自身完成红色交互标识、对话选择和本地化脚本读取。原版柜台与商店的服务保持不变。
 - hall.c 的 0x992728 和 0x5de4b0 只在必要时隔离浴场按键。0xb54640 经 guest_call_fp 设置猎人动作层，运行时仅在坐浴时阻止主角基础待机打断动作。p3_motion.py 解出 4283 第 6 组的 60、61、62、63、64、66，按 GU 的骨骼次序转换髋、腰、脊柱和四肢，写入 LMT 6 型四元数和 5 型位置轨道。native_poses.h 在原生动作入口临时绑定并在离开时恢复。挂接空闲事件表，避免伸展等动作触发原酒杯事件。转换动作不可用时回退到既有 GU 片段。
-- scenery.h 根据生成的顶点范围修改本分支的 MOD，检查顶点数量和字节数，按初始顶点重算，避免逐帧累积漂移。18 和 20 号贴图各为 4×4 帧序列。灯笼与光晕共用支点，33 号网格为达摩本体。除贴图外，动效的时间和幅度采用近似参数。
+- scenery.h 根据生成的顶点范围更新地图 MOD，按初始顶点重算位置与 UV。吊链使用 P3 的第 41 号网格和顶部固定点。18、20 号贴图分别保存火星与火焰的 4×4 序列帧，每帧周围留透明边，使用地图的透明材质。灯笼与光晕共用支点，33 号网格为达摩本体。spring.py 让石兽嘴的水幕（170）和泡沫（171）沿同一世界坐标方向流动，并在出水口下方减弱池面反光。spring.py 移除正对石兽嘴、容易被侧面看穿的一张原生蒸汽片。石兽嘴水幕、P001_FUK 喷雾、其它蒸汽条和两侧瀑布沿用原有材质。两侧瀑布沿用各自的 UV。水面上的泡沫和落水环纹都在世界坐标中移动。
 - 进入结云村楼梯顶端门口时，临时借用远端 ACN 动作 16，离开范围或开始转场前恢复。镜头独立于 HUD 和可操作状态。门口到楼梯沿高度过渡。village.py 对原 MOD 的 15 段三角带清空索引，替换两段墙并补上两侧和门口。
 - 可选执行 python p3_motion.py D:/path D:/out，将已提供的 NPC 子文件、原始片段和键值 NPZ 导出到本地。额外研究条目为 4091、4092、4093、4278、4280、4282 和 4284。所有原始资产与生成头文件均留在本地构建目录。
 - 猎人衣橱可通过 wardrobe.selection 或 hw_query_v1 报告当前自定义服装。只在原版外观下使用临时浴衣 620。自定义外观时不重写装备请求、不隐藏腰部，也不额外触发全身重绑，避免遗漏原有装备的 CTC 物理链、碰撞和附属资源。
 - commands.h 借用本区的四个交互槽并按需临时切换 LobbyMsg 第 42、7 号文本指针。离开、进任务和停用时恢复。入浴和换区共用原生交互，不注册 HUD，不写入任务属性。坐浴期间仅接收方向键动作和 B 起身，保留 L 与十字键组合。联机时停止本地分支。
+- 仅在集会绿帘进入结云自宅时，加载 v04a01 的 ACN 后，临时修改唯一出生标记的 X、Z，保持原生地面探测高度。猎人与镜头同时在红帘前初始化。落地后核对资源、指针和坐标，恢复原标记。原生镜头全程接管，普通房门进屋不改动。
 - 文件服务绑定依赖宿主导出的 hle_register、guest_call、ldn_net_up 和 GU 服务表。场景地址、原生动作入口和数据格式均针对实测版本，升级宿主或游戏后需要再做回归。调用 rm_mhgu_resource_borrow 读取已加载的资源，按名称和类型复核指针，避免累积引用导致从结云返回普通集会所时残留旧模型。未提交外部 PR。
 
 - sound.py 把用户提供的 5815 音轨重封装为 48 kHz 双声道定长 Nintendo Opus。每个 20 ms 包含 240 字节编码数据和 8 字节帧头，外层偏移 16 是包长 248，内层偏移 28 为预跳过样本数。原始循环按 44100 Hz 的 667265 至 3606846（含）换算。只重定向本次集会用的两个 v00 音频路径，保留 GU 混音和音量控制。

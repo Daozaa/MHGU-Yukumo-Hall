@@ -106,10 +106,28 @@ def compose(parts,tracks):
             shader=47
             color[:,3]*=.66
         if p.mesh in (1,4,8,9):
-            color[:,:3]=color[:,:3]*[.83,.958,1.055]+[1,3,8]
+            color[:,:3]=color[:,:3]*[.94,1.01,1.05]+[4,5,7]
+        if p.mesh in (2,11):
+            color[:,:3]=color[:,:3]*1.07+[3,3,2]
+        uv=p.uv
+        if p.mesh in (170,171):
+            v,uv,color,strips=spring.outlet(v,color,strips,p.mesh)
+        if p.mesh==165:
+            v,uv,color,strips=spring.ripple_mesh(v,uv,color,strips,steps=4)
+            spring.soften_outlet_surface(v,color)
+        if 136<=p.mesh<=160 and p.tex in (18,20):
+            # The original sprite top vertices have zero alpha. On GU this
+            # combines with the cutout pass and removes the flame tips.
+            # Use the frame's transparent outline in the blended pass.
+            shader=47
+            foot=v[:,1].min()
+            v[:,1]=foot+(v[:,1]-foot)*(1.32 if p.tex==20 else 1.42)
+            color[:,3]=216 if p.tex==20 else 140
+            if p.tex==20:
+                color[:,:3]=[243,187,113]
         tracks[id(v)]=p.mesh
         if strips:
-            groups[tex,shader].append((v,p.uv,color,strips))
+            groups[tex,shader].append((v,uv,color,strips))
     # The PSP renderer uses additive highlights. Move each luminous
     # core just outside the shell so it survives GU's depth test.
     src=next(q for q in parts if q.mesh==128)
@@ -133,6 +151,20 @@ def compose(parts,tracks):
     return dict(sorted(groups.items(),key=lambda kv:(kv[0][1]==47,kv[0][1]==55)))
 
 
+def flipbook(image):
+    """Keep a transparent sampling margin inside each 60-pixel frame."""
+    from PIL import Image
+    tile=np.zeros((240,240,4),dtype=np.uint8)
+    height,width=image.shape[:2]
+    for row in range(4):
+        for col in range(4):
+            frame=image[row*height//4:(row+1)*height//4,col*width//4:(col+1)*width//4]
+            frame=np.asarray(Image.fromarray(frame).resize((50,50),Image.Resampling.LANCZOS))
+            x,y=col*60+5,row*60+5
+            tile[y:y+50,x:x+50]=frame
+    return tile
+
+
 def atlas(groups,textures):
     # Relink appends new entries at the end of the ARC. The stage MRL
     # expects resident textures, so place them in existing earlier TEX slots.
@@ -151,10 +183,15 @@ def atlas(groups,textures):
         ox,oy = tile%4*256, tile//4%4*256
         img = textures[tex]
         from PIL import Image
-        img = np.asarray(Image.fromarray(img).resize((240,240),Image.Resampling.LANCZOS))
+        sprite=tex in (18,20) and shader==47
+        if sprite:
+            img=flipbook(img)
+        else:
+            img=np.asarray(Image.fromarray(img).resize((240,240),Image.Resampling.LANCZOS))
         images[sheet][oy:oy+256,ox:ox+256] = np.pad(img,((8,8),(8,8),(0,0)),mode='wrap' if tex in (19,22,28) else 'edge')
         for xyz,uv,color,strips in batch:
-            out[sheet,shader].append((xyz,(uv*240+[ox+8,oy+8])/1024,color,strips))
+            cell_uv=uv*200+5 if sprite else uv*240
+            out[sheet,shader].append((xyz,(cell_uv+[ox+8,oy+8])/1024,color,strips))
         tile += 1
     return dict(out),images
 
@@ -169,12 +206,19 @@ def emit_tracks(path,groups,tracks):
         q=np.concatenate([v for batch in groups.values() for v,*_ in batch
                           if tracks.get(id(v))==m and len(v)>8])
         for i in (m,*extra):pivot[i]=(m,q[:,0].mean(),q[:,1].max(),q[:,2].mean())
+    chain=next(v for batch in groups.values() for v,*_ in batch if tracks.get(id(v))==41)
+    attachment=chain[chain[:,1]>=chain[:,1].max()-3].mean(0)
+    pivot[41]=(0,*attachment)
     first=0
     for (tex,_),batch in groups.items():
         for xyz,*_ in batch:
             m=tracks.get(id(xyz),190 if tex=='mist' else -1)
-            if m in pivot or m in (2,5,6,7,33,117,118,119,190) or 136<=m<=182 or m==184:
+            if m in pivot or m in (2,5,6,7,33,117,118,119,190,191,192,193) or 136<=m<=182 or m==184:
                 lamp,x,y,z=pivot.get(m,(0,0,0,0))
+                if m in (191,192,193):
+                    x,y,z=xyz.mean(0)
+                elif 136<=m<=160:
+                    x,y,z=xyz[:,0].mean(),xyz[:,1].min(),xyz[:,2].mean()
                 rows.append('{%d,%d,%d,%d,%.4ff,%.4ff,%.4ff},'%(first,len(xyz),m,lamp,x,y,z))
             first+=len(xyz)
     path.write_text('#define HALL_VERTICES %d\nstatic const Track tracks[]={\n'%first+
@@ -202,12 +246,18 @@ def build(package,ge,arc,texcodec,lighting_arc,header):
     # the horizon and retain the warmer, higher-contrast autumn foreground.
     textures=dict(enumerate(textures))
     textures['daylight']=np.full((16,16,4),255,dtype=np.uint8)
-    for key,strength in ((5,.54),(6,.21),(7,.26),(1,.19)):
+    # Match the daylight seen through the departure arch without changing
+    # indoor exposure or replacing the P3 ridge and cloud artwork.
+    sky=textures[57].copy()
+    sky_rgb=sky[:,:,:3].astype(float)
+    sky[:,:,:3]=sky_rgb+(255-sky_rgb)*[.14,.115,.08]
+    textures[57]=sky
+    for key,strength in ((5,.43),(6,.16),(7,.22),(1,.16)):
         layer=textures[key].copy()
         rgb=layer[:,:,:3].astype(float)
         haze=np.array([151.,188.,207.])
         blend=strength*(.90+.22*np.linspace(0,1,len(layer))[:,None,None])
-        layer[:,:,:3]=rgb*(1-blend)+haze*blend
+        layer[:,:,:3]=np.clip((rgb*(1-blend)+haze*blend)*[1.14,1.11,1.085]+[8,7,5],0,255)
         textures[key]=layer
     tracks={}
     groups = compose(parts,tracks)
